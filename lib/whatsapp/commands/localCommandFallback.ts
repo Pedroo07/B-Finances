@@ -35,10 +35,10 @@ function escapeRegExp(value: string): string {
 }
 
 const NON_CREATE_HINTS =
-  /\b(quanto|quantos|quantas|qnt|qto|qual|quais|liste|listar|lista|mostre|mostrar|mostra|ver|veja|tem|houve|existe|consult\w*|ultim[oa]s?|resumo|balanco|fatura|faturas|extrato|historico|saldo|relatorio|ranking|grafico|apag\w*|delet\w*|exclu\w*|remov\w*|edit\w*|alter\w*|mud\w*|troc\w*|corrig\w*|atualiz\w*|pendentes?|investimentos?|ajuda)\b|\?/;
+  /\b(quanto|quantos|quantas|qnt|qto|qual|quais|liste|listar|lista|mostre|mostrar|mostra|ver|veja|tem|houve|existe|consult\w*|busc\w*|procur\w*|ach\w*|encontr\w*|ultim[oa]s?|resumo|balanco|fatura|faturas|extrato|historico|saldo|relatorio|ranking|grafico|apag\w*|delet\w*|exclu\w*|remov\w*|tir\w*|cancel\w*|desfaz\w*|desfiz|estorn(?:a|ar|e|ou)\w*|edit\w*|alter\w*|mud\w*|troc\w*|corrig\w*|atualiz\w*|pendentes?|invest\w*|resgat\w*|boleto|ajuda)\b|^(?:nao|era|na\s+verdade|foi\s+mal|desculpa|esquece|errad[oa]|quis\s+dizer)\b|\?/;
 
 const INCOME_HINTS =
-  /\b(recebi|recebido|ganhei|entrou|entrada|salario|freela|renda|lucro|vendi)\b/;
+  /\b(recebi|recebido|recebida|ganhei|entrou|entrada|caiu|salario|freela|freelance|renda|lucro|vendi|vendido|vendida|reembolso|reembolsaram|rendimento|dividendo|comissao|bonus|bonificacao|cache|mesada|pensao|restituicao|cashback)\b|\bme\s+(?:mandou|enviou|transferiu|pagou|depositou|passou|deu|devolveu|repassou|fez\s+(?:um\s+)?pix)\b|\b(?:mandaram|enviaram|transferiram|pagaram|depositaram|devolveram)\b|\b(?:mandou|enviou|transferiu|pagou|depositou|passou|deu|devolveu)\s+(?:um\s+pix\s+)?(?:pra|para)\s+mim\b/;
 
 const CARD_OPTIONS: TransactionValidationOption[] = CREDIT_CARD_BANK_KEYS.map(
   (bankKey) => ({
@@ -107,7 +107,7 @@ type PaymentHit = {
 };
 
 const PAYMENT_VERB_PREFIX =
-  "(?:(?:\\be\\s+)?\\b(?:recebi|recebido|recebendo|paguei|pago|pagando|passei|passado|caiu|feito|fiz|mandei|enviei)\\s+)?";
+  "(?:(?:\\be\\s+)?(?:\\bme\\s+)?\\b(?:recebi|recebido|recebida|recebendo|recebeu|paguei|pago|pagando|pagou|passei|passado|passou|caiu|feito|fiz|fez|mandei|mandou|enviei|enviou|transferi|transferiu|depositei|depositou|devolveu|deu)\\s+)?";
 
 function findCardByName(normalized: string): PaymentHit | null {
   // Nome do banco sem a palavra "cartao" ("40 reais no nubank"). Exige uma
@@ -132,7 +132,7 @@ function findCardByName(normalized: string): PaymentHit | null {
 
 function findPayment(normalized: string): PaymentHit {
   const debit = new RegExp(
-    `${PAYMENT_VERB_PREFIX}(?:\\b(?:no|na|em|via|pelo|pela)\\s+)?(?:\\bcartao\\s+(?:de\\s+)?)?\\bdebito\\b`,
+    `${PAYMENT_VERB_PREFIX}(?:\\b(?:no|na|em|via|pelo|pela)\\s+)?(?:\\b(?:um|uma)\\s+)?(?:\\bcartao\\s+(?:de\\s+)?)?\\bdebito\\b`,
   ).exec(normalized);
   if (debit) {
     return {
@@ -143,7 +143,7 @@ function findPayment(normalized: string): PaymentHit {
   }
 
   const pix = new RegExp(
-    `${PAYMENT_VERB_PREFIX}(?:\\b(?:no|na|em|via|pelo|pela|por)\\s+)?\\bpix\\b`,
+    `${PAYMENT_VERB_PREFIX}(?:\\b(?:no|na|em|via|pelo|pela|por)\\s+)?(?:\\b(?:um|uma)\\s+)?\\bpix\\b`,
   ).exec(normalized);
   if (pix) {
     return {
@@ -225,7 +225,7 @@ function findPayment(normalized: string): PaymentHit {
 }
 
 const ACTION_VERBS_EDGE =
-  /^(?:eu\s+)?(?:gastei|comprei|paguei|pago|recebi|recebido|ganhei|vendi|vendido|entrou|saiu|caiu|foi|foram|adicione|adiciona|adicionar|registre|registra|registrar|lance|lanca|lancar|anote|anota|anotar|coloca|coloque|colocar|depositei|transferi|mandei|enviei)\b|\b(?:e\s+)?(?:gastei|comprei|paguei|pago|recebi|recebido|ganhei|vendi|vendido|entrou|saiu|caiu)$/i;
+  /^(?:eu\s+)?(?:gastei|comprei|paguei|pago|pagou|recebi|recebido|recebeu|ganhei|vendi|vendido|entrou|saiu|caiu|foi|foram|adicione|adiciona|adicionar|registre|registra|registrar|lance|lanca|lancar|anote|anota|anotar|coloca|coloque|colocar|depositei|depositou|transferi|transferiu|mandei|mandou|enviei|enviou|devolveu|passou|fez)\b|\b(?:e\s+|me\s+)?(?:gastei|comprei|paguei|pago|pagou|recebi|recebido|recebeu|ganhei|vendi|vendido|entrou|saiu|caiu|mandou|enviou|transferiu|depositou|devolveu|passou|me|pra mim|para mim)$/i;
 
 function buildDescription(original: string, spans: Span[]): string | null {
   // Remove os trechos de valor/pagamento mantendo a grafia original do usuario.
@@ -244,7 +244,7 @@ function buildDescription(original: string, spans: Span[]): string | null {
 
   // Remove conectores soltos no inicio/fim ("de", "no", "com", "por"...)
   const connectors =
-    /^(?:de|do|da|dos|das|no|na|nos|nas|em|com|por|pelo|pela|pra|para|um|uma|uns|umas|o|a|os|as|meu|minha|e|que)\s+|\s+(?:de|do|da|dos|das|no|na|nos|nas|em|com|por|pelo|pela|pra|para|e|que)$/i;
+    /^(?:de|do|da|dos|das|no|na|nos|nas|em|com|por|pelo|pela|pra|para|um|uma|uns|umas|o|a|os|as|meu|minha|me|e|que)\s+|\s+(?:de|do|da|dos|das|no|na|nos|nas|em|com|por|pelo|pela|pra|para|um|uma|me|e|que)$/i;
   let previous = "";
   while (previous !== text) {
     previous = text;
@@ -258,6 +258,15 @@ function buildDescription(original: string, spans: Span[]): string | null {
 
   if (!text || !/[a-zA-ZÀ-ÿ]/.test(text)) return null;
   return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+const AMBIGUOUS_OR_CONVERSATIONAL_FOR_FAST_PATH =
+  /\b(me|mim|comigo|nos|vc|voce|ela|ele|eles|elas|isso|isto|essa|esse|aquela|aquele|mesm[oa]|anterior|nao|nem|nunca|na\s+verdade|era|seria|foi\s+mal|desculpa|errad[oa]|acho|talvez|mas|porem|porque|pq|se|quase|desfaz|estorna|cancela|muda|troca|conta\s+de|contas|fatura|boleto|devolveu|emprest\w*)\b|[?\n;]/;
+
+export function isSafeForLocalCreateFastPath(messageText: string): boolean {
+  const normalized = normalizeText(messageText.trim().normalize("NFC"));
+  if (!normalized) return false;
+  return !AMBIGUOUS_OR_CONVERSATIONAL_FOR_FAST_PATH.test(normalized);
 }
 
 export function buildLocalFallbackCommand(
