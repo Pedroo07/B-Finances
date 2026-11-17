@@ -78,6 +78,7 @@ const FIELD_VALUE_QUESTIONS: Record<EditableTransactionField, string> = {
   date: "Qual é a nova data?",
   category: "Qual é a nova categoria?",
   paymentMethod: "Qual é o novo método de pagamento?",
+  type: "Qual é o novo tipo: receita ou despesa?",
 };
 
 const FIELD_UPDATED_LABELS: Record<EditableTransactionField, string> = {
@@ -86,6 +87,7 @@ const FIELD_UPDATED_LABELS: Record<EditableTransactionField, string> = {
   date: "Data atualizada",
   category: "Categoria atualizada",
   paymentMethod: "Método de pagamento atualizado",
+  type: "Tipo atualizado",
 };
 
 function normalizeText(value: string): string {
@@ -124,7 +126,8 @@ function isUpdateField(value: unknown): value is EditableTransactionField {
     value === "amount" ||
     value === "date" ||
     value === "category" ||
-    value === "paymentMethod"
+    value === "paymentMethod" ||
+    value === "type"
   );
 }
 
@@ -232,11 +235,19 @@ function parseField(messageText: string): EditableTransactionField | null {
   if (/\b(valor|preco|quantia)\b/.test(normalized)) return "amount";
   if (/\b(data|dia)\b/.test(normalized)) return "date";
   if (/\b(categoria)\b/.test(normalized)) return "category";
+  if (/\b(tipo)\b/.test(normalized)) return "type";
   if (
     /\b(metodo|pagamento|forma de pagar|forma de pagamento)\b/.test(normalized)
   ) {
     return "paymentMethod";
   }
+  return null;
+}
+
+function parseTransactionType(messageText: string): "income" | "expense" | null {
+  const normalized = normalizeText(messageText);
+  if (/\b(receita|entrada|ganho|income)\b/.test(normalized)) return "income";
+  if (/\b(despesa|gasto|saida|expense)\b/.test(normalized)) return "expense";
   return null;
 }
 
@@ -419,6 +430,17 @@ async function applyUpdate(
   if (field === "amount") value = parseAmount(messageText);
   if (field === "date") value = parseDate(messageText);
   if (field === "category") value = parseCategory(messageText);
+  if (field === "type") {
+    const newType = parseTransactionType(messageText);
+    if (newType === "income" && target.source === "card_transaction") {
+      return {
+        completed: false,
+        message:
+          "Compras de cartão de crédito não podem ser alteradas para receita.",
+      };
+    }
+    value = newType;
+  }
 
   if (field === "paymentMethod") {
     const payment = parsePaymentMethod(messageText);
@@ -488,6 +510,7 @@ async function applyUpdate(
       date: "Informe uma data válida, por exemplo: hoje ou 12/07/2026.",
       category:
         "Informe uma categoria válida, por exemplo: alimentação ou transporte.",
+      type: "Informe o tipo: receita ou despesa.",
     };
     return {
       completed: false,
@@ -510,6 +533,25 @@ async function applyUpdate(
         ? Math.abs(Number(value))
         : -Math.abs(Number(value));
   }
+  if (field === "type") {
+    const nextType = value === "income" ? "income" : "expense";
+    patch.type = nextType;
+    patch.amount =
+      nextType === "income"
+        ? Math.abs(target.amount)
+        : -Math.abs(target.amount);
+    if (
+      nextType === "income" &&
+      !["salary", "extra", "other"].includes(target.category ?? "other")
+    ) {
+      patch.category = "other";
+    } else if (
+      nextType === "expense" &&
+      ["salary", "extra"].includes(target.category ?? "")
+    ) {
+      patch.category = "other";
+    }
+  }
 
   if (target.source === "card_transaction") {
     await updateCardTransaction(userId, target.id, patch);
@@ -523,6 +565,13 @@ async function applyUpdate(
     ...(field === "date" ? { date: String(value) } : {}),
     ...(field === "category" ? { category: String(value) } : {}),
     ...(field === "amount" ? { amount: Number(patch.amount) } : {}),
+    ...(field === "type"
+      ? {
+          type: patch.type as "income" | "expense",
+          amount: Number(patch.amount),
+          ...(patch.category ? { category: String(patch.category) } : {}),
+        }
+      : {}),
   };
 
   return {
@@ -548,6 +597,7 @@ function extractInlineValue(
     amount: /^(?:(?:o|a)\s+)?(?:valor|pre[cç]o|quantia)\s+(.+)$/iu,
     date: /^(?:(?:a|o)\s+)?(?:data|dia)\s+(.+)$/iu,
     category: /^(?:(?:a|o)\s+)?categoria\s+(.+)$/iu,
+    type: /^(?:(?:o)\s+)?tipo\s+(.+)$/iu,
     paymentMethod:
       /^(?:(?:o|a)\s+)?(?:(?:m[eé]todo|forma)\s+(?:de\s+)?pagamento|pagamento)\s+(.+)$/iu,
   };

@@ -50,7 +50,8 @@ export type BFinanceUpdateField =
   | "amount"
   | "date"
   | "category"
-  | "paymentMethod";
+  | "paymentMethod"
+  | "type";
 
 export type BFinanceUpdateReference = "recent" | "latest";
 

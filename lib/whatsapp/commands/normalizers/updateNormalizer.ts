@@ -11,7 +11,8 @@ export type NormalizedUpdateField =
   | "amount"
   | "date"
   | "category"
-  | "paymentMethod";
+  | "paymentMethod"
+  | "type";
 
 export type ExtractedUpdatePayload = {
   field: NormalizedUpdateField | null;
@@ -53,6 +54,10 @@ const FIELD_PATTERNS: Array<{
   {
     field: "category",
     pattern: /^(?:(?:a|o)\s+)?categoria\b[\s,:;-]*/iu,
+  },
+  {
+    field: "type",
+    pattern: /^(?:(?:o)\s+)?tipo\b[\s,:;-]*/iu,
   },
 ];
 
@@ -120,6 +125,12 @@ function extractUpdateParts(messageText: string): UpdateParts | null {
   if (!field && cleanValue) {
     if (extractMoney(cleanValue) !== null) {
       field = "amount";
+    } else if (
+      /^(?:uma?\s+)?(?:receita|entrada|ganho|income|despesa|gasto|saida|expense)$/i.test(
+        normalizeText(cleanValue),
+      )
+    ) {
+      field = "type";
     }
   }
 

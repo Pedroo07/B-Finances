@@ -21,7 +21,7 @@ export function clearlyStartsNewCommand(messageText: string): boolean {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .trim();
-  return /^(gastei|comprei|recebi|ganhei|adicione|adicionar|registre|registrar|altere|alterar|atualize|atualizar|mude|mudar|corrija|corrigir|edite|editar|troque|trocar|quanto|liste|listar|mostre|mostrar|resumo|apague|apagar|delete|deletar)\b/.test(
+  return /^(gastei|comprei|recebi|ganhei|paguei|adicione|adicionar|adiciona|registre|registrar|registra|altere|alterar|altera|atualize|atualizar|atualiza|mude|mudar|muda|corrija|corrigir|corrigi|edite|editar|edita|troque|trocar|troca|quanto|liste|listar|lista|mostre|mostrar|mostra|resumo|saldo|ajuda|menu|!?ping|apague|apagar|apaga|delete|deletar|deleta|exclua|excluir|exclui|remova|remover|remove)\b/.test(
     normalized,
   );
 }
