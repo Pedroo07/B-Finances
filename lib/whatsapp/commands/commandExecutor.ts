@@ -49,8 +49,13 @@ import {
   getInvestments,
   type Investment,
 } from "@/lib/services/admin/investmentsAdmin";
-import { handleDelete } from "../handlers/deleteHandler";
-import { handlePayment } from "../handlers/paymentHandler";
+import {
+  buildDeleteSelectionMessage,
+  buildDeleteSingleConfirmationMessage,
+  createPendingDeleteAction,
+} from "../handlers/deleteTransactionHandler";
+import { isGenericDeletePlaceholder } from "./normalizers/deleteNormalizer";
+import { handlePaymentDetailed } from "../handlers/paymentHandler";
 import { IntentType } from "../intents/intentTypes";
 import type {
   BFinanceCommand,
@@ -1099,49 +1104,232 @@ async function executeUpdateTransaction(
   };
 }
 
+const TARGET_TOKEN_STOPWORDS = new Set([
+  "a",
+  "o",
+  "as",
+  "os",
+  "um",
+  "uma",
+  "uns",
+  "umas",
+  "de",
+  "do",
+  "da",
+  "dos",
+  "das",
+  "em",
+  "no",
+  "na",
+  "nos",
+  "nas",
+  "por",
+  "para",
+  "pra",
+  "pro",
+  "com",
+  "e",
+  "que",
+]);
+
+function matchesDescriptionTokens(
+  item: CommandTransactionItem,
+  description: string,
+): boolean {
+  const tokens = normalizeText(description)
+    .split(/\s+/)
+    .filter((token) => token.length >= 2 && !TARGET_TOKEN_STOPWORDS.has(token));
+  if (tokens.length === 0) return false;
+  const searchable = normalizeText(
+    [item.description, item.category, item.cardName, item.paymentMethod]
+      .filter(Boolean)
+      .join(" "),
+  );
+  return tokens.every((token) => searchable.includes(token));
+}
+
+async function queryDeleteCandidates(
+  userId: string,
+  command: BFinanceCommand,
+): Promise<UpdateTransactionTarget[]> {
+  const result = await queryTransactions(userId, command);
+  if (result.items.length > 0) {
+    return result.items.slice(0, 8) as UpdateTransactionTarget[];
+  }
+
+  const description = command.filters?.description;
+  if (!description) return [];
+
+  // Fallback por tokens relevantes (ex: "mae mandou" encontra "Mae me mandou um").
+  const relaxedCommand: BFinanceCommand = {
+    ...command,
+    filters: {
+      ...command.filters,
+      description: null,
+      limit: null,
+    },
+  };
+  const relaxedResult = await queryTransactions(userId, relaxedCommand);
+  const tokenMatches = applyLimit(
+    relaxedResult.items.filter((item) =>
+      matchesDescriptionTokens(item, description),
+    ),
+    command.filters,
+  );
+  return tokenMatches.slice(0, 8) as UpdateTransactionTarget[];
+}
+
 async function executeDeleteTransaction(
   userId: string,
   command: BFinanceCommand,
+  recentTransaction?: UpdateTransactionTarget | null,
 ): Promise<BFinanceCommandResult> {
-  const description = command.data?.description || command.filters?.description;
+  const rawDescription = command.filters?.description || command.data?.description;
+  const description = isGenericDeletePlaceholder(rawDescription)
+    ? null
+    : (rawDescription ?? null);
+  const filters: BFinanceFilters = {
+    ...command.filters,
+    description,
+    amount: command.filters?.amount ?? command.data?.amount ?? null,
+  };
+  const reference = command.update?.reference ?? null;
+  const hasExplicitTarget = Boolean(
+    description ||
+      filters.category ||
+      (filters.amount !== null && filters.amount !== undefined) ||
+      (filters.minAmount !== null && filters.minAmount !== undefined) ||
+      (filters.maxAmount !== null && filters.maxAmount !== undefined) ||
+      command.period?.isExplicit ||
+      command.scope?.cardName ||
+      command.scope?.paymentMethod,
+  );
 
-  if (
-    !description ||
-    /\b(aquela|aquele|isso|essa|esse)\b/.test(normalizeText(description))
-  ) {
+  const recentMatchesType =
+    recentTransaction &&
+    (command.transactionType === undefined ||
+      command.transactionType === "all" ||
+      command.transactionType === recentTransaction.type);
+
+  if (reference === "recent" && !hasExplicitTarget) {
+    if (recentTransaction && recentMatchesType) {
+      return {
+        success: true,
+        kind: "ready_message",
+        command,
+        message: buildDeleteSingleConfirmationMessage(recentTransaction),
+        pendingAction: createPendingDeleteAction({
+          step: "confirm",
+          target: recentTransaction,
+          command,
+        }),
+      };
+    }
+
     return {
-      success: false,
-      kind: "clarification",
+      success: true,
+      kind: "ready_message",
       command,
-      missingFields: ["description"],
       message:
-        "Qual transação você quer apagar? Dê uma pista, como descrição, valor, data ou cartão.",
+        'Qual transação você gostaria de excluir? Dê uma pista, como descrição, valor, data, cartão, ou diga "a última".',
+      pendingAction: createPendingDeleteAction({
+        step: "criteria",
+        command,
+      }),
     };
   }
 
-  const source =
-    command.resource === "card_transaction" ||
-    (command.scope?.includeCardTransactions &&
-      !command.scope.includeNormalTransactions)
-      ? "card"
-      : "transaction";
-  const result = await handleDelete(
-    userId,
-    source === "card"
-      ? IntentType.DELETE_CARD_TRANSACTION
-      : IntentType.DELETE_TRANSACTION,
-    {
-      description,
-      source,
+  if (!hasExplicitTarget && reference !== "latest") {
+    const noun =
+      command.transactionType === "expense"
+        ? "despesa"
+        : command.transactionType === "income"
+          ? "receita"
+          : "transação";
+    return {
+      success: true,
+      kind: "ready_message",
+      command,
+      message: `Qual ${noun} você gostaria de excluir? Dê uma pista, como descrição, valor, data, cartão, ou diga "a última".`,
+      pendingAction: createPendingDeleteAction({
+        step: "criteria",
+        command,
+      }),
+    };
+  }
+
+  const targetCommand: BFinanceCommand = {
+    ...command,
+    filters: {
+      ...filters,
+      orderBy: reference === "latest" ? "created_desc" : "date_desc",
+      ...(reference === "latest" ? { limit: 1 } : { limit: 8 }),
     },
-  );
+    scope: command.scope ?? {
+      includeNormalTransactions: true,
+      includeCardTransactions: true,
+      cardName: null,
+      excludeCardTransactions: false,
+      paymentMethod: null,
+      excludePaymentMethod: null,
+    },
+  };
+
+  let candidates = await queryDeleteCandidates(userId, targetCommand);
+
+  // Se o usuario informou descricao/valor explicitos com um tipo especifico ("excluir a despesa X"),
+  // mas a transacao foi salva com o tipo oposto, faz uma busca ampla antes de falhar.
+  if (
+    candidates.length === 0 &&
+    reference !== "latest" &&
+    hasExplicitTarget &&
+    targetCommand.transactionType &&
+    targetCommand.transactionType !== "all"
+  ) {
+    candidates = await queryDeleteCandidates(userId, {
+      ...targetCommand,
+      transactionType: "all",
+    });
+  }
+
+  if (candidates.length === 0) {
+    return {
+      success: true,
+      kind: "ready_message",
+      command,
+      message:
+        '❌ Não encontrei nenhuma transação com essa pista. Tente informar outro detalhe (descrição, valor, data ou cartão) ou envie "cancelar".',
+      pendingAction: createPendingDeleteAction({
+        step: "criteria",
+        command,
+      }),
+    };
+  }
+
+  if (candidates.length === 1) {
+    return {
+      success: true,
+      kind: "ready_message",
+      command,
+      message: buildDeleteSingleConfirmationMessage(candidates[0]),
+      pendingAction: createPendingDeleteAction({
+        step: "confirm",
+        target: candidates[0],
+        command,
+      }),
+    };
+  }
 
   return {
     success: true,
     kind: "ready_message",
     command,
-    message: result.message,
-    pendingAction: result.pendingAction,
+    message: buildDeleteSelectionMessage(candidates),
+    pendingAction: createPendingDeleteAction({
+      step: "select",
+      candidates,
+      command,
+    }),
   };
 }
 
@@ -1184,7 +1372,7 @@ async function executePayment(
     };
   }
 
-  const result = await handlePayment(
+  const result = await handlePaymentDetailed(
     userId,
     isInvoice ? IntentType.PAY_CARD_INVOICE : IntentType.PAY_BILL,
     isInvoice
@@ -1201,7 +1389,8 @@ async function executePayment(
     success: true,
     kind: "ready_message",
     command,
-    message: result,
+    message: result.message,
+    ...(result.pendingAction ? { pendingAction: result.pendingAction } : {}),
   };
 }
 
@@ -1530,7 +1719,7 @@ export async function executeBFinanceCommand({
       (command.resource === "transaction" ||
         command.resource === "card_transaction")
     ) {
-      return await executeDeleteTransaction(userId, command);
+      return await executeDeleteTransaction(userId, command, recentTransaction);
     }
 
     if (
