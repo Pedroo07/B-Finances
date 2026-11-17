@@ -186,7 +186,16 @@ export async function confirmDelete(
       pendingAction.type === "delete_transaction" ||
       pendingAction.type === "delete_card_transaction"
     ) {
-      const isConfirmed = confirmation.toLowerCase().includes("sim");
+      const normalizedConfirmation = confirmation
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[.!?]+$/g, "")
+        .trim();
+      const isConfirmed =
+        /^(sim|s|confirmar|confirmo|pode apagar|pode deletar|pode excluir|pode sim|ok|beleza|isso)$/.test(
+          normalizedConfirmation,
+        ) || normalizedConfirmation.includes("sim");
 
       if (!isConfirmed) {
         return "❌ Exclusão cancelada.";
