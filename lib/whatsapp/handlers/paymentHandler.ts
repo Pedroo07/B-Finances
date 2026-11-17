@@ -33,41 +33,104 @@ function getNumberParameter(
   return undefined;
 }
 
+export type PendingBillSelectionAction = {
+  type: "select_bill_for_payment";
+  bills: Array<{ id: string; description: string; amount: number }>;
+};
+
 export async function handlePayment(
   userId: string,
   intent: IntentType,
   parameters: PaymentParameters,
 ): Promise<string> {
+  const detailed = await handlePaymentDetailed(userId, intent, parameters);
+  return detailed.message;
+}
+
+export async function handlePaymentDetailed(
+  userId: string,
+  intent: IntentType,
+  parameters: PaymentParameters,
+): Promise<{
+  message: string;
+  pendingAction?: PendingBillSelectionAction;
+}> {
   try {
     if (intent === IntentType.PAY_BILL) {
       return await handleBillPayment(userId, parameters);
     }
 
     if (intent === IntentType.PAY_CARD_INVOICE) {
-      return await handleCardInvoicePayment(userId, parameters);
+      return { message: await handleCardInvoicePayment(userId, parameters) };
     }
 
-    return "❌ Tipo de pagamento não reconhecido.";
+    return { message: "❌ Tipo de pagamento não reconhecido." };
   } catch (error) {
     console.error("Erro ao processar pagamento:", error);
-    return "❌ Ocorreu um erro ao processar o pagamento. Tente novamente.";
+    return {
+      message: "❌ Ocorreu um erro ao processar o pagamento. Tente novamente.",
+    };
   }
+}
+
+export async function confirmBillSelection(
+  userId: string,
+  pendingAction: PendingBillSelectionAction,
+  selectionText: string,
+): Promise<{ message: string; keepPending?: boolean }> {
+  const normalized = selectionText
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+  const numMatch = normalized.replace(/^#/, "").match(/^\d+$/);
+  const selectedBill = numMatch
+    ? pendingAction.bills[Number(numMatch[0]) - 1]
+    : pendingAction.bills.find((bill) => {
+        const desc = bill.description
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase()
+          .trim();
+        return desc === normalized || desc.includes(normalized);
+      });
+
+  if (!selectedBill) {
+    return {
+      keepPending: true,
+      message: `Não encontrei essa opção. Responda com o número da conta (1 a ${pendingAction.bills.length}) ou envie "cancelar".`,
+    };
+  }
+
+  const today = formatBrasiliaDate();
+  await payBillAccount(userId, selectedBill.id, today);
+  return {
+    message: `✅ Conta "${selectedBill.description}" paga com sucesso!\n💰 Valor: R$ ${selectedBill.amount.toFixed(2)}`,
+  };
 }
 
 async function handleBillPayment(
   userId: string,
   parameters: PaymentParameters,
-): Promise<string> {
+): Promise<{
+  message: string;
+  pendingAction?: PendingBillSelectionAction;
+}> {
   const description = getStringParameter(parameters, "description");
 
   if (!description) {
-    return "❌ Por favor, especifique qual conta você quer pagar (ex: 'pagar conta de luz').";
+    return {
+      message:
+        "❌ Por favor, especifique qual conta você quer pagar (ex: 'pagar conta de luz').",
+    };
   }
 
   const bills = await findBillByDescription(userId, description);
 
   if (bills.length === 0) {
-    return "❌ Nenhuma conta pendente encontrada com essa descrição.";
+    return {
+      message: "❌ Nenhuma conta pendente encontrada com essa descrição.",
+    };
   }
 
   if (bills.length > 1) {
@@ -75,8 +138,18 @@ async function handleBillPayment(
     bills.forEach((bill, index) => {
       response += `${index + 1}. ${bill.description} - R$ ${bill.amount.toFixed(2)}\n`;
     });
-    response += `\n_Qual você deseja pagar? Responda com o número._`;
-    return response;
+    response += `\n_Qual você deseja pagar? Responda com o número ou "cancelar"._`;
+    return {
+      message: response,
+      pendingAction: {
+        type: "select_bill_for_payment",
+        bills: bills.map((bill) => ({
+          id: bill.id,
+          description: bill.description,
+          amount: bill.amount,
+        })),
+      },
+    };
   }
 
   const bill = bills[0];
@@ -84,7 +157,9 @@ async function handleBillPayment(
 
   await payBillAccount(userId, bill.id, today);
 
-  return `✅ Conta "${bill.description}" paga com sucesso!\n💰 Valor: R$ ${bill.amount.toFixed(2)}`;
+  return {
+    message: `✅ Conta "${bill.description}" paga com sucesso!\n💰 Valor: R$ ${bill.amount.toFixed(2)}`,
+  };
 }
 
 async function handleCardInvoicePayment(
