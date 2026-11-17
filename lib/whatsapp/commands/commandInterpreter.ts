@@ -1,9 +1,13 @@
 import { generateContentWithTaskRouting } from "../ai/geminiClient";
 import { CREDIT_CARD_NAMES_TEXT } from "@/lib/creditCards/catalog";
 import type { ShortTermMemorySnapshot } from "../utils/shortTermMemory";
+import type { RecentTransactionReference } from "../utils/sessionManager";
 import { getBrasiliaDate } from "../utils/brasiliaDate";
 import { parseMoney } from "../utils/moneyParser";
-import { buildLocalFallbackCommand } from "./localCommandFallback";
+import {
+  buildLocalFallbackCommand,
+  isSafeForLocalCreateFastPath,
+} from "./localCommandFallback";
 import { resolveFastRoute } from "./fastRouter";
 import type {
   BFinanceAction,
@@ -17,10 +21,19 @@ import type {
   BFinanceUpdateReference,
 } from "./types";
 
+export type PendingClarificationContext = {
+  originalMessage: string;
+  question: string;
+  command?: BFinanceCommand;
+};
+
 type InterpreterInput = {
   messageText: string;
   conversationHistory: string;
   shortTermMemory?: ShortTermMemorySnapshot | null;
+  recentTransaction?: RecentTransactionReference | null;
+  pendingClarification?: PendingClarificationContext | null;
+  skipLocalFastPath?: boolean;
   currentDate?: Date;
   maxGenerationTimeMs?: number;
 };
@@ -91,12 +104,54 @@ const UPDATE_FIELDS = new Set<BFinanceUpdateField>([
   "date",
   "category",
   "paymentMethod",
+  "type",
 ]);
 
 const UPDATE_REFERENCES = new Set<BFinanceUpdateReference>([
   "recent",
   "latest",
 ]);
+
+function formatRecentTransactionPrompt(
+  recentTransaction?: RecentTransactionReference | null,
+): string {
+  if (!recentTransaction) return "Nenhuma transacao recente manipulada.";
+  return JSON.stringify({
+    description: recentTransaction.description,
+    amount: Math.abs(recentTransaction.amount),
+    type: recentTransaction.type,
+    date: recentTransaction.date,
+    paymentMethod: recentTransaction.paymentMethod,
+    cardName: recentTransaction.cardName,
+    source: recentTransaction.source,
+  });
+}
+
+function formatPendingClarificationPrompt(
+  pendingClarification?: PendingClarificationContext | null,
+): string {
+  if (!pendingClarification) return "Nenhum esclarecimento pendente.";
+  return [
+    `Mensagem original: ${pendingClarification.originalMessage}`,
+    `Pergunta feita ao usuario: ${pendingClarification.question}`,
+    pendingClarification.command
+      ? `Comando parcial: ${JSON.stringify(pendingClarification.command)}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function hasActiveClarificationInMemory(
+  shortTermMemory?: ShortTermMemorySnapshot | null,
+): boolean {
+  const lastTurn = shortTermMemory?.turns.at(-1);
+  if (!lastTurn) return false;
+  const cmd = lastTurn.parameters?.command as BFinanceCommand | undefined;
+  if (cmd?.action === "clarify") return true;
+  if (/\?\s*$/.test(lastTurn.assistantReply.trim())) return true;
+  return false;
+}
 
 
 function formatDateForPrompt(date: Date): string {
@@ -349,9 +404,13 @@ function buildClarificationCommand(question: string): BFinanceCommand {
 
 function buildSystemInstruction(
   input: Pick<
-    Required<InterpreterInput>,
-    "messageText" | "conversationHistory" | "shortTermMemory" | "currentDate"
-  >,
+    InterpreterInput,
+    | "messageText"
+    | "conversationHistory"
+    | "shortTermMemory"
+    | "recentTransaction"
+    | "pendingClarification"
+  > & { currentDate: Date },
 ): string {
   const today = formatDateForPrompt(input.currentDate);
 
@@ -359,6 +418,12 @@ function buildSystemInstruction(
 Sua unica tarefa e converter a mensagem do usuario em UM JSON valido no contrato BFinanceCommand.
 
 DATA DE HOJE: ${today}
+
+ULTIMA TRANSACAO RECENTE (manipulada/criada recentemente):
+${formatRecentTransactionPrompt(input.recentTransaction)}
+
+CONTEXTO DE ESCLARECIMENTO PENDENTE:
+${formatPendingClarificationPrompt(input.pendingClarification)}
 
 HISTORICO RECENTE:
 ${input.conversationHistory}
@@ -409,7 +474,7 @@ CONTRATO DE SAIDA:
     "installmentCount": number | null
   },
   "update": {
-    "field": "description" | "amount" | "date" | "category" | "paymentMethod" | null,
+    "field": "description" | "amount" | "date" | "category" | "paymentMethod" | "type" | null,
     "value": string | number | null,
     "reference": "recent" | "latest" | null,
     "targetText": string | null
@@ -426,9 +491,14 @@ REGRAS:
 - Ao preencher clarification.question, escreva em português do Brasil com acentuação correta.
 - Nao execute regras finais de data, calculo ou escopo. Apenas interprete a intencao.
 - Nao invente dados financeiros.
+- REGRA CRITICA DE CONTINUIDADE DE CONTEXTO: Se houver CONTEXTO DE ESCLARECIMENTO PENDENTE ou se o HISTORICO RECENTE/MEMORIA CURTA mostrar que o assistente acabou de fazer uma pergunta para completar uma acao (ex.: "Qual despesa voce gostaria de excluir?", "Qual transacao quer alterar?", "Qual o valor?", "Qual descricao?"), interprete a mensagem atual COMO RESPOSTA A ESSA ACAO, combinando o contexto anterior com os novos dados! So abandone o contexto se o usuario iniciar claramente um assunto completamente novo (ex.: "quanto gastei hoje", "fatura do nubank", "ajuda").
+- DISTINCAO RECEITA VS DESPESA (MUITO IMPORTANTE):
+  - Quando OUTRA pessoa envia/transfere/paga/deposita dinheiro para o usuario ("mae me mandou um pix de 200", "joao me transferiu 50", "cliente me pagou 300", "caiu 100 na conta", "devolveram 80", "reembolso de 40", "vendi X por 90"), o dinheiro ENTROU -> transactionType: "income"!
+  - Quando o USUARIO paga/envia/gasta/compra ("mandei um pix de 200 pra mae", "paguei 50 pro joao", "gastei 40 no almoco", "comprei X"), o dinheiro SAIU -> transactionType: "expense"!
+  - Em recebimentos por Pix de pessoas ("mae me mandou um pix de 200"), use data.description concisa e clara (ex.: "Pix da mãe" ou "Mãe"), data.paymentMethod "pix", data.category "extra" (ou "other" se generico).
 - Em toda criacao de transacao, preencha data.category com UMA categoria canonica.
 - Categorias de despesa: fixes (contas fixas, luz, agua, internet e telefone), foods (mercado, restaurante, padaria, alimentos e lanches), housing (aluguel, condominio e moradia), transport (Uber, taxi, combustivel, estacionamento e transporte publico), delivery (iFood, Rappi e entrega de comida), shopping (roupas, calcados, eletronicos, farmacia e compras), subscriptions (assinaturas, mensalidades e streaming), entertainment (cinema, festas, viagens, shows e lazer) ou other.
-- Categorias de receita: salary (salario e pagamento do trabalho principal), extra (freela, bonus, comissao, venda e renda extra) ou other.
+- Categorias de receita: salary (salario e pagamento do trabalho principal), extra (freela, bonus, comissao, venda, presente, reembolso e renda extra) ou other.
 - Use other somente quando a descricao nao der nenhuma pista util. O estabelecimento, produto ou servico citado deve ser usado para inferir a categoria.
 - Se o usuario indicar explicitamente uma categoria, respeite a escolha dele.
 - Exemplos de categoria: mercado/padaria/restaurante => foods; conta de luz/internet => fixes; tenis/roupa/Amazon => shopping; Uber/gasolina => transport; iFood => delivery; Netflix/academia => subscriptions; aluguel/condominio => housing; cinema/show => entertainment.
@@ -436,7 +506,7 @@ REGRAS:
 - O texto pode vir de audio transcrito ou ter erros de digitacao. Se o nome do cartao estiver parecido com um cartao aceito (ex.: "inte" ou "intel" => Inter, "nu bank" => Nubank, "mercado" => Mercado Pago), use o nome canonico mais proximo em vez de pedir esclarecimento.
 - Mensagens no formato "<descricao> <valor> [reais] [no cartao X]" sao criacao de transacao: action create, transactionType expense, data.description com a descricao, data.amount com o valor e, se houver cartao, resource card_transaction, data.paymentMethod credit_card e data.cardName.
 - Para "quanto gastei", "qnt foi de gasto", "quanto entrou": action query, resource transaction, operation total.
-- Para "liste", "ultimas", "mostre": action query, operation list.
+- Para "liste", "ultimas", "mostre", "busca", "procura": action query, operation list.
 - Para "resumo financeiro", "como foi meu mes", "balanco", "minhas financas": action query, resource summary, operation summary.
 - Para "estou gastando muito?", "analise minhas financas", "consultoria financeira" ou "onde posso economizar?": action query, resource summary, operation summary ou detail. Nao responda como consultor.
 - Para "com qual categoria gastei mais?", "qual categoria cresceu mais?", "maiores categorias": action query, resource transaction, operation ranking.
@@ -452,14 +522,21 @@ REGRAS:
 - Para "comprei um tenis de 1500 parcelado em 10x": action create, resource card_transaction, transactionType expense, data.amount 1500 e data.installmentCount 10. O valor informado e o total da compra.
 - Expressoes como "parcelado", "dividido", "em 5 vezes" ou "5x" indicam compra parcelada no cartao. Sem essas expressoes, installmentCount deve ser 1.
 - Para "recebi 300 do freela": action create, resource transaction, transactionType income, data preenchido.
-- Para atualizacoes, use filters/period/scope SOMENTE para identificar a transacao existente e update SOMENTE para o campo e o novo valor. Nunca coloque o novo valor em filters.
-- Em "altere o valor para 4,75", use update.field amount, update.value 4.75 e update.reference recent.
-- Em "altere o valor da ultima despesa para 4,75", use update.field amount, update.value 4.75, update.reference latest e transactionType expense.
-- Em "altere o valor da padaria para 4,75", use filters.description padaria, update.field amount e update.value 4.75.
+- EXCLUSOES (delete):
+  - Para "excluir despesa", "apagar transacao", "quero deletar um gasto" (sem especificar qual): action delete, resource transaction, transactionType correspondente ("expense" | "income" | "all"), filters vazios (o executor perguntara os detalhes). NAO use action clarify!
+  - Para "excluir a ultima transacao", "apaga o ultimo gasto", "deleta a ultima receita": action delete, resource transaction, update.reference "latest", transactionType correspondente, filters.description null.
+  - Para "apaga essa", "exclui isso", "desfaz", "apaga a que acabei de lancar": action delete, resource transaction, update.reference "recent".
+  - Para "excluir a despesa mae me mandou um", "apaga o pix de 200", "apaga o uber de ontem": action delete, preencha filters.description / filters.amount / period / scope conforme informado.
+- ATUALIZACOES (update):
+  - Use filters/period/scope SOMENTE para identificar a transacao existente e update SOMENTE para o campo e o novo valor. Nunca coloque o novo valor em filters.
+  - Em "altere o valor para 4,75", use update.field amount, update.value 4.75 e update.reference recent.
+  - Em "altere o valor da ultima despesa para 4,75", use update.field amount, update.value 4.75, update.reference latest e transactionType expense.
+  - Em "altere o valor da padaria para 4,75", use filters.description padaria, update.field amount e update.value 4.75.
+  - Em "era receita", "na verdade foi entrada", "mude para receita", "troque para despesa": action update, update.field "type", update.value "income" (ou "expense"), update.reference "recent" (se nao citar outra transacao).
 - Para cartao de credito, use resource card_transaction apenas quando for uma compra/transacao de cartao; use resource invoice para fatura.
 - Para "sem cartao", "ignore cartao", "tirando credito", marque escopo negativo. A normalizacao deterministica fara a correcao final.
 - Para "agora so os acima de 500" ou "ordene do maior para o menor", use a memoria para manter a consulta anterior e alterar somente o filtro.
-- Se faltar informacao essencial para criar, pagar, atualizar ou apagar, use action clarify com pergunta curta.
+- Use action clarify SOMENTE quando realmente nao houver intencao identificavel nem mesmo usando HISTORICO RECENTE, MEMORIA CURTA e CONTEXTO DE ESCLARECIMENTO PENDENTE.
 
 EXEMPLOS:
 "quanto gastei esse mes?" => query transaction total expense current_month
@@ -477,14 +554,22 @@ EXEMPLOS:
 "despesas sem cartao" => query transaction list expense, exclude card
 "so pix" => query transaction list all, paymentMethod pix
 "gastos com comida" => query transaction list expense, category foods
+"excluir despesa" => delete transaction expense (sem filtros)
+"excluir a ultima transacao" => delete transaction all, update.reference latest
+"apaga o ultimo gasto" => delete transaction expense, update.reference latest
+"apaga essa" / "desfaz" => delete transaction all, update.reference recent
 "apaga o uber de ontem" => delete transaction, description uber, yesterday
+"excluir a despesa mae me mandou um" => delete transaction expense, filters.description "mae me mandou um"
 "edita o mercado" => update transaction, description mercado
 "altere o valor para 4,75" => update transaction, update amount 4.75, reference recent
 "altere o valor da ultima despesa para 4,75" => update transaction expense, update amount 4.75, reference latest
+"era receita, nao despesa" => update transaction, update field "type", value "income", reference recent
 "paguei a conta de luz" => pay bill, description luz
 "minhas contas pendentes" => query bill list
 "como foi meu mes?" => query summary summary current_month
 "Corte de cabelo 40 reais no cartao nubank" => create card_transaction expense, description "Corte de cabelo", amount 40, paymentMethod credit_card, cardName Nubank
+"Mae me mandou um pix de 200 reais" => create transaction income, description "Pix da mãe", amount 200, category extra, paymentMethod pix
+"Mandei um pix de 200 reais pra mae" => create transaction expense, description "Pix para mãe", amount 200, category other, paymentMethod pix
 "Vendi um ventilador por 90 reais recebi no pix" => create transaction income, description "Ventilador", amount 90, category extra, paymentMethod pix
 "transferencia 50 no cartao inte" => create card_transaction expense, description "Transferencia", amount 50, paymentMethod credit_card, cardName Inter`;
 }
@@ -493,30 +578,41 @@ export async function interpretBFinanceCommand({
   messageText,
   conversationHistory,
   shortTermMemory = null,
+  recentTransaction = null,
+  pendingClarification = null,
+  skipLocalFastPath = false,
   currentDate = getBrasiliaDate(),
   maxGenerationTimeMs = 15000,
 }: InterpreterInput): Promise<BFinanceCommand> {
-  // 1. FAST-PATH: Se a mensagem for um lançamento direto claro
-  // (ex.: "Corte de cabelo 40 reais no cartao nubank", "transferencia 50 no cartao inte"),
-  // interpretamos localmente em 0ms. Isso elimina latência, economiza cota de IA
-  // e evita qualquer lentidão ou erro 503/timeout da API externa.
-  const fastLocalCommand = buildLocalFallbackCommand(messageText);
-  if (fastLocalCommand) {
-    console.info(
-      "[CommandInterpreter] Fast-path local executado com sucesso (0ms):",
-      JSON.stringify(fastLocalCommand),
-    );
-    return fastLocalCommand;
+  const hasClarificationContext =
+    skipLocalFastPath ||
+    Boolean(pendingClarification) ||
+    hasActiveClarificationInMemory(shortTermMemory);
+
+  // 1. FAST-PATH: Somente para lancamentos diretos e inequivocos sem contexto pendente.
+  // Frases conversacionais, com pronomes, terceiros ("mae me mandou"), negacoes ou
+  // respostas a perguntas anteriores vao direto para a IA com historico completo.
+  if (!hasClarificationContext && isSafeForLocalCreateFastPath(messageText)) {
+    const fastLocalCommand = buildLocalFallbackCommand(messageText);
+    if (fastLocalCommand) {
+      console.info(
+        "[CommandInterpreter] Fast-path local executado com sucesso (0ms):",
+        JSON.stringify(fastLocalCommand),
+      );
+      return fastLocalCommand;
+    }
   }
 
   // Fast-route determinístico para consultas rápidas comuns (saldo, faturas, gastos hoje)
-  const fastRoute = resolveFastRoute(messageText);
-  if (fastRoute.type === "command") {
-    console.info(
-      "[CommandInterpreter] Fast-route determinístico executado com sucesso (0ms):",
-      JSON.stringify(fastRoute.command),
-    );
-    return fastRoute.command;
+  if (!pendingClarification) {
+    const fastRoute = resolveFastRoute(messageText);
+    if (fastRoute.type === "command") {
+      console.info(
+        "[CommandInterpreter] Fast-route determinístico executado com sucesso (0ms):",
+        JSON.stringify(fastRoute.command),
+      );
+      return fastRoute.command;
+    }
   }
 
   // 2. IA (Gemini): para consultas, relatórios, resumos, edições, exclusões e frases complexas.
@@ -524,6 +620,8 @@ export async function interpretBFinanceCommand({
     messageText,
     conversationHistory,
     shortTermMemory,
+    recentTransaction,
+    pendingClarification,
     currentDate,
   };
 
@@ -537,7 +635,7 @@ export async function interpretBFinanceCommand({
         maxOutputTokens: 2048,
         responseMimeType: "application/json",
       },
-      timeoutMs: 3500,
+      timeoutMs: 5500,
       maxTotalTimeMs: maxGenerationTimeMs,
     });
 
@@ -549,8 +647,10 @@ export async function interpretBFinanceCommand({
   } catch (error) {
     console.error("Erro ao interpretar comando B-Finances:", error);
 
-    // Se a IA falhou, tenta mais uma vez o fallback local (caso algo tenha escapado)
-    const localCommand = buildLocalFallbackCommand(messageText);
+    // Se a IA falhou, tenta o fallback local (se nao houver esclarecimento pendente de outro fluxo)
+    const localCommand = !pendingClarification
+      ? buildLocalFallbackCommand(messageText)
+      : null;
     if (localCommand) {
       console.warn(
         "[CommandInterpreter] Usando interpretação local de fallback:",

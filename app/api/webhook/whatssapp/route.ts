@@ -15,15 +15,28 @@ import {
   type PendingUpdateTransactionAction,
   type UpdateTransactionTarget,
 } from "@/lib/whatsapp/handlers/updateTransactionHandler";
+import {
+  handleDeleteTransactionPendingAction,
+  isPendingDeleteTransactionAction,
+  type PendingDeleteTransactionAction,
+} from "@/lib/whatsapp/handlers/deleteTransactionHandler";
+import {
+  confirmBillSelection,
+  type PendingBillSelectionAction,
+} from "@/lib/whatsapp/handlers/paymentHandler";
 import { clearlyStartsNewCommand } from "@/lib/whatsapp/handlers/updateTransactionFlow";
 import { resolveFastRoute } from "@/lib/whatsapp/commands/fastRouter";
-import { interpretBFinanceCommand } from "@/lib/whatsapp/commands/commandInterpreter";
+import {
+  interpretBFinanceCommand,
+  type PendingClarificationContext,
+} from "@/lib/whatsapp/commands/commandInterpreter";
 import { executeBFinanceCommand } from "@/lib/whatsapp/commands/commandExecutor";
 import { formatBFinanceResponse } from "@/lib/whatsapp/commands/responseFormatter";
 import { normalizeCommandFilters } from "@/lib/whatsapp/commands/normalizers/filterNormalizer";
 import { normalizeCommandInstallments } from "@/lib/whatsapp/commands/normalizers/installmentNormalizer";
 import { normalizeCommandCategory } from "@/lib/whatsapp/commands/normalizers/categoryNormalizer";
 import { normalizeCommandUpdate } from "@/lib/whatsapp/commands/normalizers/updateNormalizer";
+import { normalizeCommandDelete } from "@/lib/whatsapp/commands/normalizers/deleteNormalizer";
 import { normalizeCommandPeriod } from "@/lib/whatsapp/commands/normalizers/periodNormalizer";
 import { normalizeCommandScope } from "@/lib/whatsapp/commands/normalizers/scopeNormalizer";
 import { normalizeCommandResource } from "@/lib/whatsapp/commands/normalizers/resourceNormalizer";
@@ -38,9 +51,13 @@ import {
   checkRateLimit,
   getLastTransactionReference,
   rememberLastTransactionReference,
+  clearLastTransactionReference,
+  saveShortTermMemorySnapshot,
+  type RecentTransactionReference,
 } from "@/lib/whatsapp/utils/sessionManager";
 import {
   getShortTermMemory,
+  hydrateShortTermMemory,
   rememberShortTermTopic,
   type ShortTermMemorySnapshot,
 } from "@/lib/whatsapp/utils/shortTermMemory";
@@ -177,7 +194,7 @@ function buildHistoryString(
   ) {
     historyWithoutCurrentMessage.pop();
   }
-  const recentHistory = historyWithoutCurrentMessage.slice(-4);
+  const recentHistory = historyWithoutCurrentMessage.slice(-8);
   if (recentHistory.length === 0) return "Nenhum historico anterior.";
   return recentHistory.map((h) => `${h.role}: ${h.text}`).join("\n");
 }
@@ -308,6 +325,132 @@ function buildPendingUpdateCriteriaCommand(
     } else if (/\b(receita|entrada|ganho)\b/.test(normalized)) {
       command.transactionType = "income";
     }
+  }
+
+  return command;
+}
+
+const CLARIFY_PENDING_TTL_MS = 10 * 60 * 1000;
+
+type PendingClarificationAction = {
+  type: "clarify_intent";
+  originalMessage: string;
+  question: string;
+  command?: BFinanceCommand;
+  expiresAt: string;
+};
+
+function createPendingClarificationAction(
+  originalMessage: string,
+  question: string,
+  command?: BFinanceCommand,
+): PendingClarificationAction {
+  return {
+    type: "clarify_intent",
+    originalMessage,
+    question,
+    ...(command ? { command } : {}),
+    expiresAt: new Date(Date.now() + CLARIFY_PENDING_TTL_MS).toISOString(),
+  };
+}
+
+function extractValidPendingClarification(
+  pendingAction: { type?: string; [key: string]: unknown } | null,
+): PendingClarificationContext | null {
+  if (!pendingAction || pendingAction.type !== "clarify_intent") return null;
+  const expiresAt =
+    typeof pendingAction.expiresAt === "string"
+      ? Date.parse(pendingAction.expiresAt)
+      : NaN;
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  if (
+    typeof pendingAction.originalMessage !== "string" ||
+    typeof pendingAction.question !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    originalMessage: pendingAction.originalMessage,
+    question: pendingAction.question,
+    command: isRecord(pendingAction.command)
+      ? (pendingAction.command as BFinanceCommand)
+      : undefined,
+  };
+}
+
+function buildPendingDeleteCriteriaCommand(
+  pendingAction: PendingDeleteTransactionAction,
+  messageText: string,
+  currentDate: Date,
+): BFinanceCommand {
+  const normalized = normalizeFreeText(messageText);
+  const latestReference = /\b(ultim[oa]|mais recente)\b/.test(normalized);
+  const recentReference = /\b(essa|esse|isso|aquela|aquele|anterior)\b/.test(
+    normalized,
+  );
+  const baseCommand: BFinanceCommand = {
+    ...(pendingAction.command ?? { confidence: 0.9 }),
+    action: "delete",
+    resource: "transaction",
+    period: undefined,
+    filters: {},
+    scope: {
+      includeNormalTransactions: true,
+      includeCardTransactions: true,
+      cardName: null,
+      excludeCardTransactions: false,
+      paymentMethod: null,
+      excludePaymentMethod: null,
+    },
+    update: {
+      reference: latestReference
+        ? "latest"
+        : recentReference
+          ? "recent"
+          : null,
+    },
+  };
+
+  let command = normalizeCommandDelete(messageText, baseCommand);
+  command = normalizeCommandPeriod(messageText, command, currentDate);
+  command = normalizeCommandScope(messageText, command, currentDate);
+  command = normalizeCommandFilters(messageText, command, currentDate);
+
+  const money = extractMoney(messageText);
+  if (
+    money &&
+    money.value > 0 &&
+    !command.filters?.amount &&
+    !/\b\d{1,2}[/-]\d{1,2}/.test(normalized)
+  ) {
+    command.filters = { ...command.filters, amount: Math.abs(money.value) };
+  }
+
+  const hasStructuredCriterion = Boolean(
+    command.filters?.description ||
+      command.filters?.category ||
+      (command.filters?.amount !== null &&
+        command.filters?.amount !== undefined) ||
+      command.period?.isExplicit ||
+      command.scope?.cardName ||
+      command.scope?.paymentMethod,
+  );
+
+  if (!hasStructuredCriterion && !latestReference && !recentReference) {
+    command.filters = {
+      ...command.filters,
+      description: messageText.trim(),
+    };
+  }
+
+  if (
+    pendingAction.command?.transactionType &&
+    pendingAction.command.transactionType !== "all" &&
+    command.transactionType === "all" &&
+    !/\b(transacao|transacoes|lancamento|item)\b/.test(normalized)
+  ) {
+    command.transactionType = pendingAction.command.transactionType;
   }
 
   return command;
@@ -618,33 +761,149 @@ async function handlePendingActionIfApplicable(
   fromPhoneNumber: string,
   messageText: string,
   messageId?: string,
-): Promise<boolean> {
+  recentTransaction?: RecentTransactionReference | null,
+): Promise<{
+  handled: boolean;
+  pendingClarification?: PendingClarificationContext | null;
+}> {
+  if (pendingAction.type === "clarify_intent") {
+    if (isCancelPendingResponse(messageText)) {
+      await clearPendingAction(fromPhoneNumber);
+      const reply = "Ação cancelada.";
+      await sendWhatsAppMessage(fromPhoneNumber, reply);
+      await updateSessionHistory(fromPhoneNumber, "assistant", reply);
+      return { handled: true };
+    }
+
+    const clarification = extractValidPendingClarification(pendingAction);
+    await clearPendingAction(fromPhoneNumber);
+    if (
+      !clarification ||
+      clearlyStartsNewCommand(messageText) ||
+      resolveFastRoute(messageText).type !== "none"
+    ) {
+      return { handled: false, pendingClarification: null };
+    }
+
+    return { handled: false, pendingClarification: clarification };
+  }
+
   if (isCancelPendingResponse(messageText)) {
     await clearPendingAction(fromPhoneNumber);
     const reply = "Ação cancelada.";
     await sendWhatsAppMessage(fromPhoneNumber, reply);
     await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-    return true;
+    return { handled: true };
   }
 
   if (pendingAction.type === "clarify_transaction_field") {
-    return await handleTransactionFieldClarification(
+    const handled = await handleTransactionFieldClarification(
       pendingAction,
       userId,
       fromPhoneNumber,
       messageText,
       messageId,
     );
+    return { handled };
   }
 
   if (pendingAction.type === "select_card_for_query") {
-    return await handleCardSelectionPendingAction(
+    const handled = await handleCardSelectionPendingAction(
       pendingAction,
       userId,
       fromPhoneNumber,
       messageText,
       messageId,
     );
+    return { handled };
+  }
+
+  if (pendingAction.type === "select_bill_for_payment") {
+    if (clearlyStartsNewCommand(messageText)) {
+      await clearPendingAction(fromPhoneNumber);
+      return { handled: false };
+    }
+
+    const billResult = await confirmBillSelection(
+      userId,
+      pendingAction as unknown as PendingBillSelectionAction,
+      messageText,
+    );
+    if (!billResult.keepPending) {
+      await clearPendingAction(fromPhoneNumber);
+    }
+    await sendWhatsAppMessage(fromPhoneNumber, billResult.message);
+    await updateSessionHistory(fromPhoneNumber, "assistant", billResult.message);
+    return { handled: true };
+  }
+
+  if (pendingAction.type === "delete_transaction_flow") {
+    if (clearlyStartsNewCommand(messageText)) {
+      await clearPendingAction(fromPhoneNumber);
+      return { handled: false };
+    }
+
+    const deleteState = await handleDeleteTransactionPendingAction(
+      userId,
+      pendingAction,
+      messageText,
+    );
+
+    if (deleteState.needsCriteria && isPendingDeleteTransactionAction(deleteState.pendingAction ?? pendingAction)) {
+      const activePending = (deleteState.pendingAction ?? pendingAction) as PendingDeleteTransactionAction;
+      const command = buildPendingDeleteCriteriaCommand(
+        activePending,
+        messageText,
+        getBrasiliaDate(),
+      );
+      const commandResult = await executeBFinanceCommand({
+        userId,
+        command,
+        messageText,
+        phoneNumber: fromPhoneNumber,
+        recentTransaction,
+        whatsappMessageId: messageId,
+      });
+
+      if (
+        commandResult.success &&
+        commandResult.kind === "ready_message" &&
+        commandResult.pendingAction
+      ) {
+        await setPendingAction(fromPhoneNumber, commandResult.pendingAction);
+      } else {
+        await clearPendingAction(fromPhoneNumber);
+      }
+
+      const reply = formatBFinanceResponse(commandResult);
+      await sendWhatsAppMessage(fromPhoneNumber, reply);
+      const memorySnapshot = rememberShortTermTopic(fromPhoneNumber, {
+        toolName: "bfinance_command",
+        parameters: { command },
+        userMessage: messageText,
+        assistantReply: reply,
+      });
+      saveShortTermMemorySnapshot(fromPhoneNumber, memorySnapshot).catch(console.error);
+      await updateSessionHistory(fromPhoneNumber, "assistant", reply);
+      return { handled: true };
+    }
+
+    if (deleteState.pendingAction) {
+      await setPendingAction(fromPhoneNumber, deleteState.pendingAction);
+    } else {
+      await clearPendingAction(fromPhoneNumber);
+    }
+
+    if (
+      deleteState.deletedTarget &&
+      recentTransaction?.id === deleteState.deletedTarget.id
+    ) {
+      await clearLastTransactionReference(fromPhoneNumber);
+    }
+
+    await sendWhatsAppMessage(fromPhoneNumber, deleteState.message);
+    await updateSessionHistory(fromPhoneNumber, "assistant", deleteState.message);
+    return { handled: true };
   }
 
   if (pendingAction.type === "select_transaction_from_query") {
@@ -654,12 +913,12 @@ async function handlePendingActionIfApplicable(
         "Essa lista foi criada em uma versão anterior. Faça a consulta novamente.";
       await sendWhatsAppMessage(fromPhoneNumber, reply);
       await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-      return true;
+      return { handled: true };
     }
 
     if (!isNumericSelectionResponse(messageText)) {
       await clearPendingAction(fromPhoneNumber);
-      return false;
+      return { handled: false };
     }
 
     const selection = resolveQueryTransactionSelection(
@@ -672,7 +931,7 @@ async function handlePendingActionIfApplicable(
       const reply = "Essa lista expirou. Faça a consulta novamente.";
       await sendWhatsAppMessage(fromPhoneNumber, reply);
       await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-      return true;
+      return { handled: true };
     }
 
     if (!selection.valid || !selection.target) {
@@ -687,7 +946,7 @@ async function handlePendingActionIfApplicable(
         .join("\n");
       await sendWhatsAppMessage(fromPhoneNumber, reply);
       await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-      return true;
+      return { handled: true };
     }
 
     await rememberTransactionTarget(fromPhoneNumber, selection.target);
@@ -699,13 +958,13 @@ async function handlePendingActionIfApplicable(
     }
     await sendWhatsAppMessage(fromPhoneNumber, result.message);
     await updateSessionHistory(fromPhoneNumber, "assistant", result.message);
-    return true;
+    return { handled: true };
   }
 
   if (pendingAction.type === "update_transaction") {
     if (clearlyStartsNewCommand(messageText)) {
       await clearPendingAction(fromPhoneNumber);
-      return false;
+      return { handled: false };
     }
 
     if (
@@ -725,7 +984,7 @@ async function handlePendingActionIfApplicable(
           "assistant",
           pendingState.message,
         );
-        return true;
+        return { handled: true };
       }
 
       const command = buildPendingUpdateCriteriaCommand(
@@ -736,7 +995,7 @@ async function handlePendingActionIfApplicable(
 
       if (!command) {
         await clearPendingAction(fromPhoneNumber);
-        return false;
+        return { handled: false };
       }
 
       const commandResult = await executeBFinanceCommand({
@@ -771,7 +1030,7 @@ async function handlePendingActionIfApplicable(
       const reply = formatBFinanceResponse(commandResult);
       await sendWhatsAppMessage(fromPhoneNumber, reply);
       await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-      return true;
+      return { handled: true };
     }
 
     const result = await handleUpdateTransactionPendingAction(
@@ -794,12 +1053,12 @@ async function handlePendingActionIfApplicable(
 
     await sendWhatsAppMessage(fromPhoneNumber, result.message);
     await updateSessionHistory(fromPhoneNumber, "assistant", result.message);
-    return true;
+    return { handled: true };
   }
 
   if (!isPendingActionResponse(messageText)) {
     await clearPendingAction(fromPhoneNumber);
-    return false;
+    return { handled: false };
   }
 
   if (
@@ -816,7 +1075,7 @@ async function handlePendingActionIfApplicable(
     await clearPendingAction(fromPhoneNumber);
     await sendWhatsAppMessage(fromPhoneNumber, reply);
     await updateSessionHistory(fromPhoneNumber, "assistant", reply);
-    return true;
+    return { handled: true };
   }
 
   if (pendingAction.type === "find_transaction_multiple") {
@@ -831,11 +1090,11 @@ async function handlePendingActionIfApplicable(
 
     await sendWhatsAppMessage(fromPhoneNumber, selection.message);
     await updateSessionHistory(fromPhoneNumber, "assistant", selection.message);
-    return true;
+    return { handled: true };
   }
 
   await clearPendingAction(fromPhoneNumber);
-  return false;
+  return { handled: false };
 }
 
 export async function GET(req: Request) {
@@ -997,21 +1256,27 @@ export async function POST(req: Request) {
     // Busca a sessão uma única vez para pendingAction e histórico (elimina múltiplas leituras ao Firestore)
     const session = await getSession(fromPhoneNumber);
     const pendingAction = session?.pendingAction || null;
-    const shortTermMemory = getShortTermMemory(fromPhoneNumber);
+    const shortTermMemory =
+      hydrateShortTermMemory(fromPhoneNumber, session?.shortTermMemory) ??
+      getShortTermMemory(fromPhoneNumber);
+    const recentTransaction =
+      await getLastTransactionReference(fromPhoneNumber);
 
     // Registra mensagem do usuário em segundo plano (não bloqueia o tempo de resposta)
     updateSessionHistory(fromPhoneNumber, "user", messageText).catch(console.error);
 
+    let pendingClarification: PendingClarificationContext | null = null;
     if (pendingAction) {
-      const handledPending = await handlePendingActionIfApplicable(
+      const pendingResult = await handlePendingActionIfApplicable(
         pendingAction,
         userId,
         fromPhoneNumber,
         messageText,
         currentMessageId,
+        recentTransaction,
       );
 
-      if (handledPending) {
+      if (pendingResult.handled) {
         if (currentMessageId) {
           markMessageCompleted(currentMessageId, {
             userId,
@@ -1020,10 +1285,14 @@ export async function POST(req: Request) {
         }
         return NextResponse.json({ status: "success" });
       }
+
+      pendingClarification = pendingResult.pendingClarification ?? null;
     }
 
     // 1. Fast-Route Determinístico (Tier 1: 0ms de IA): Ping, Saudações, Menu e Consultas Diretas
-    const fastRoute = resolveFastRoute(messageText, requestStartedAt);
+    const fastRoute = !pendingClarification
+      ? resolveFastRoute(messageText, requestStartedAt)
+      : { type: "none" as const };
     if (fastRoute.type === "instant_reply") {
       await sendWhatsAppMessage(fromPhoneNumber, fastRoute.message);
       updateSessionHistory(fromPhoneNumber, "assistant", fastRoute.message).catch(console.error);
@@ -1057,6 +1326,9 @@ export async function POST(req: Request) {
         messageText,
         conversationHistory,
         shortTermMemory,
+        recentTransaction,
+        pendingClarification,
+        skipLocalFastPath: Boolean(pendingClarification),
         currentDate,
         maxGenerationTimeMs: Math.max(
           MIN_INTERPRETER_BUDGET_MS,
@@ -1067,6 +1339,7 @@ export async function POST(req: Request) {
     const normalizerContext = { previousCommand };
 
     let command = normalizeCommandUpdate(messageText, interpretedCommand);
+    command = normalizeCommandDelete(messageText, command);
     const targetMessageText =
       command.action === "update"
         ? (command.update?.targetText ?? "")
@@ -1097,8 +1370,6 @@ export async function POST(req: Request) {
 
     console.log("B-Finances command:", JSON.stringify(command));
 
-    const recentTransaction =
-      await getLastTransactionReference(fromPhoneNumber);
     const commandResult = await executeBFinanceCommand({
       userId,
       command,
@@ -1123,6 +1394,15 @@ export async function POST(req: Request) {
       await setPendingAction(
         fromPhoneNumber,
         createQuerySelectionAction(commandResult.items),
+      );
+    } else if (!commandResult.success && commandResult.kind === "clarification") {
+      await setPendingAction(
+        fromPhoneNumber,
+        createPendingClarificationAction(
+          messageText,
+          commandResult.message,
+          command,
+        ),
       );
     }
 
@@ -1154,12 +1434,13 @@ export async function POST(req: Request) {
     const reply = formatBFinanceResponse(commandResult);
     await sendWhatsAppMessage(fromPhoneNumber, reply);
 
-    rememberShortTermTopic(fromPhoneNumber, {
+    const updatedMemory = rememberShortTermTopic(fromPhoneNumber, {
       toolName: "bfinance_command",
       parameters: { command },
       userMessage: messageText,
       assistantReply: reply,
     });
+    saveShortTermMemorySnapshot(fromPhoneNumber, updatedMemory).catch(console.error);
 
     updateSessionHistory(fromPhoneNumber, "assistant", reply).catch(console.error);
 
