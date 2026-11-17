@@ -178,6 +178,14 @@ export async function payBillAccount(
   await batch.commit();
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
 export async function findBillByDescription(
   userId: string,
   description: string,
@@ -187,15 +195,14 @@ export async function findBillByDescription(
     .where("status", "==", "pending")
     .get();
 
-  const descLower = description.toLowerCase();
+  const needle = normalizeSearchText(description);
+  if (!needle) return [];
 
   return snapshot.docs
     .filter((doc) => {
       const data = doc.data();
-      return (
-        !data.hiddenFromBills &&
-        data.description?.toLowerCase().includes(descLower)
-      );
+      const haystack = normalizeSearchText(String(data.description ?? ""));
+      return !data.hiddenFromBills && haystack.includes(needle);
     })
     .map((doc) => ({
       id: doc.id,

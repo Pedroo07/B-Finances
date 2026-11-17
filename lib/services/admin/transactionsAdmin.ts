@@ -123,6 +123,14 @@ export async function updateTransaction(
     .update(data);
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
 export async function findTransactionByDescription(
   userId: string,
   description: string,
@@ -137,12 +145,14 @@ export async function findTransactionByDescription(
     .where("date", ">=", startDateStr)
     .get();
 
-  const descLower = description.toLowerCase();
+  const needle = normalizeSearchText(description);
+  if (!needle) return [];
 
   return snapshot.docs
     .filter((doc) => {
       const data = doc.data();
-      return data.description?.toLowerCase().includes(descLower);
+      const haystack = normalizeSearchText(String(data.description ?? ""));
+      return haystack.includes(needle);
     })
     .map(mapTransactionSnapshot);
 }
