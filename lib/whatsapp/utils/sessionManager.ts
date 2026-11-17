@@ -1,4 +1,5 @@
 import { db } from "@/lib/firebaseAdmin";
+import type { ShortTermMemorySnapshot } from "./shortTermMemory";
 
 export type WhatsappPendingAction = {
   type: string;
@@ -40,6 +41,7 @@ export type WhatsappSession = {
   }>;
   pendingAction?: WhatsappPendingAction;
   lastTransactionReference?: RecentTransactionReference | null;
+  shortTermMemory?: ShortTermMemorySnapshot | null;
   lastMessageAt?: Date;
   messageCount?: number;
 };
@@ -83,11 +85,18 @@ export async function updateSessionHistory(
   const history = session.history || [];
   history.push({ role, text, timestamp: new Date() });
 
-  if (history.length > 10) {
+  while (history.length > 12) {
     history.shift();
   }
 
   await saveSession(phoneNumber, { history });
+}
+
+export async function saveShortTermMemorySnapshot(
+  phoneNumber: string,
+  snapshot: ShortTermMemorySnapshot | null,
+): Promise<void> {
+  await saveSession(phoneNumber, { shortTermMemory: snapshot });
 }
 
 function isPendingAction(action: unknown): action is WhatsappPendingAction {
@@ -118,7 +127,7 @@ export async function clearPendingAction(phoneNumber: string): Promise<void> {
   await db
     .collection("whatsapp_sessions")
     .doc(phoneNumber)
-    .update({ pendingAction: null });
+    .set({ pendingAction: null }, { merge: true });
 }
 
 const LIMIT_WINDOW_MS = 60 * 60 * 1000;

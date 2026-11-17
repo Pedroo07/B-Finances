@@ -1,4 +1,4 @@
-const SHORT_TERM_MEMORY_TTL_MS = 5 * 60 * 1000;
+const SHORT_TERM_MEMORY_TTL_MS = 10 * 60 * 1000;
 const MAX_MEMORY_TURNS = 5;
 
 export type ShortTermMemoryTurn = {
@@ -38,6 +38,35 @@ function cleanupExpiredMemory(nowMs = Date.now()): void {
       shortTermMemoryBySession.delete(sessionId);
     }
   }
+}
+
+export function hydrateShortTermMemory(
+  sessionId: string,
+  persisted?: ShortTermMemorySnapshot | null,
+): ShortTermMemorySnapshot | null {
+  const nowMs = Date.now();
+  cleanupExpiredMemory(nowMs);
+
+  const inMemory = shortTermMemoryBySession.get(sessionId);
+  if (inMemory && !isExpired(inMemory, nowMs)) {
+    return toSnapshot(inMemory);
+  }
+
+  if (!persisted || !Array.isArray(persisted.turns) || !persisted.expiresAt) {
+    return null;
+  }
+
+  const expiresAtMs = Date.parse(persisted.expiresAt);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    return null;
+  }
+
+  const hydrated: ShortTermMemoryEntry = {
+    turns: persisted.turns.slice(-MAX_MEMORY_TURNS),
+    expiresAtMs,
+  };
+  shortTermMemoryBySession.set(sessionId, hydrated);
+  return toSnapshot(hydrated);
 }
 
 export function getShortTermMemory(
