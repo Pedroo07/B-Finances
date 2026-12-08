@@ -18,6 +18,11 @@ export type CardTransactionDto = {
 export type CardTransaction = CardTransactionDto & {
   id: string;
   createdAt?: string;
+  invoicePeriodKey?: string;
+  invoicePaid?: boolean;
+  invoicePaidAt?: string;
+  invoicePaymentTransactionId?: string;
+  invoicePeriodLabel?: string;
 };
 
 function mapCardTransactionSnapshot(

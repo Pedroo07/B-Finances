@@ -1,8 +1,11 @@
 import { db } from "@/lib/firebaseAdmin";
 import {
+  getCardPaidPeriodKeys,
   getInvoicePeriodKeyForDueDate,
+  getTransactionInvoicePeriodKey,
   isValidBillingDay,
 } from "@/lib/creditCards/billing";
+import { getCreditCardBankKey } from "@/lib/creditCards/catalog";
 
 export type BillAccount = {
   id: string;
@@ -112,6 +115,13 @@ export async function payBillAccount(
     billAccountId: billId,
   };
 
+  let resolvedPeriodKey: string | null = null;
+  let resolvedClosingDay: number | undefined;
+  let resolvedDueDay: number | undefined;
+  let priorInvoices:
+    | Record<string, { amountPaid: number; paidAt: string; transactionId: string }>
+    | undefined;
+
   if (billData.creditCardId) {
     const cardRef = db
       .collection(`users/${userId}/creditCards`)
@@ -128,6 +138,9 @@ export async function payBillAccount(
           >;
         })
       : null;
+    priorInvoices = cardData?.invoices;
+    resolvedClosingDay = cardData?.closingDay;
+    resolvedDueDay = cardData?.dueDay;
     const periodKey =
       billData.creditCardInvoicePeriodKey ??
       (cardData &&
@@ -139,6 +152,7 @@ export async function payBillAccount(
             cardData.dueDay,
           )
         : paymentDate.slice(0, 7));
+    resolvedPeriodKey = periodKey;
     const invoicePayment = cardData?.invoices?.[periodKey];
     const transactionId = invoicePayment?.transactionId ?? transactionRef.id;
     paymentTransactionId = transactionId;
@@ -175,6 +189,58 @@ export async function payBillAccount(
     paymentTransactionId,
     paidAt: paymentDate,
   });
+
+  if (
+    billData.creditCardId &&
+    resolvedPeriodKey &&
+    isValidBillingDay(resolvedClosingDay) &&
+    isValidBillingDay(resolvedDueDay)
+  ) {
+    const cardTxSnap = await db
+      .collection(`users/${userId}/cardTransactions`)
+      .get();
+    const bankDocs = cardTxSnap.docs.filter(
+      (docSnap) =>
+        getCreditCardBankKey(String(docSnap.data().card ?? "")) ===
+        billData.creditCardId,
+    );
+    const priorPaidPeriodKeys = getCardPaidPeriodKeys(
+      priorInvoices,
+      bankDocs.map((docSnap) => docSnap.data() as { invoicePaid?: boolean; invoicePeriodKey?: string }),
+    );
+    priorPaidPeriodKeys.delete(resolvedPeriodKey);
+
+    for (const docSnap of bankDocs) {
+      const txData = docSnap.data() as {
+        date: string;
+        invoicePaid?: boolean;
+        invoicePeriodKey?: string;
+      };
+      if (
+        txData.invoicePaid &&
+        txData.invoicePeriodKey &&
+        txData.invoicePeriodKey !== resolvedPeriodKey
+      ) {
+        continue;
+      }
+      const txPeriod = getTransactionInvoicePeriodKey(
+        txData,
+        resolvedClosingDay,
+        resolvedDueDay,
+        priorPaidPeriodKeys,
+      );
+      if (txPeriod !== resolvedPeriodKey) continue;
+
+      batch.update(docSnap.ref, {
+        invoicePaid: true,
+        invoicePeriodKey: resolvedPeriodKey,
+        invoicePaidAt: paymentDate,
+        invoicePaymentTransactionId: paymentTransactionId,
+        invoicePeriodLabel: `Fatura ${resolvedPeriodKey}`,
+      });
+    }
+  }
+
   await batch.commit();
 }
 

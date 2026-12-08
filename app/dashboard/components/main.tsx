@@ -43,7 +43,10 @@ import {
   getBillAccounts,
   syncCreditCardInvoiceBills,
 } from "@/lib/services/billAccounts";
-import { getCardTransaction } from "@/lib/services/cardTransactions";
+import {
+  getCardTransaction,
+  reconcilePaidCardTransactions,
+} from "@/lib/services/cardTransactions";
 import { CardTransaction } from "@/lib/entities/cardTransaction";
 import {
   getCardPaidPeriodKeys,
@@ -344,9 +347,14 @@ export const Main: FC = () => {
           setUserCards(cardsData.filter(({ bankKey }) => isBankKey(bankKey)));
         }
 
-        const syncedBills = await syncDashboardCreditCardInvoices(
+        const reconciledCardTransactions = await reconcilePaidCardTransactions(
           cardsData || [],
           cardTransactionsData || [],
+        );
+
+        const syncedBills = await syncDashboardCreditCardInvoices(
+          cardsData || [],
+          reconciledCardTransactions,
           billsData || [],
         );
         if (isMounted) {

@@ -41,6 +41,7 @@ import {
   deleteCardTransaction,
   deleteCardTransactions,
   getCardTransaction,
+  reconcilePaidCardTransactions,
 } from "@/lib/services/cardTransactions";
 import {
   createUserCreditCard,
@@ -63,11 +64,12 @@ import {
   getInvoiceDateRange,
   getInvoiceDueDate,
   getInvoicePeriodKey,
-  getInvoicePeriodKeyForDate,
   getTransactionInvoicePeriodKey,
   isValidBillingDay,
 } from "@/lib/creditCards/billing";
 import { computeInvoiceBalance } from "@/lib/creditCards/invoiceBalance";
+import { getCreditCardBankKey } from "@/lib/creditCards/catalog";
+import { reconcilePaidInvoiceTransactionsForCards } from "@/lib/creditCards/reconcile";
 import { ImportInvoiceDialog } from "./import/ImportInvoiceDialog";
 
 const getTodayDate = () => {
@@ -280,15 +282,22 @@ export const Main = () => {
       "userCreditCards",
       user?.uid,
     );
+    const validCachedCards = cachedCards
+      ? cachedCards.filter(({ bankKey }) => isBankKey(bankKey))
+      : null;
     if (cachedCardTx) {
+      const hydratedTx = validCachedCards
+        ? reconcilePaidInvoiceTransactionsForCards(validCachedCards, cachedCardTx)
+            .transactions
+        : cachedCardTx;
       setItems(
-        [...cachedCardTx].sort(
+        [...hydratedTx].sort(
           (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
         ),
       );
     }
-    if (cachedCards) {
-      setUserCards(cachedCards.filter(({ bankKey }) => isBankKey(bankKey)));
+    if (validCachedCards) {
+      setUserCards(validCachedCards);
     }
     if (cachedCardTx || cachedCards) {
       setHasHydratedCache(true);
@@ -316,12 +325,18 @@ export const Main = () => {
 
         if (!isMounted) return;
 
-        const sortedItems = [...(transactions || [])].sort(
-          (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
-        );
-
         const validUserCards = userCards.filter(({ bankKey }) =>
           isBankKey(bankKey),
+        );
+        const reconciledTransactions = await reconcilePaidCardTransactions(
+          validUserCards,
+          transactions || [],
+        );
+
+        if (!isMounted) return;
+
+        const sortedItems = [...reconciledTransactions].sort(
+          (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
         );
 
         setItems(sortedItems);
@@ -345,7 +360,9 @@ export const Main = () => {
   const currentYear = new Date().getFullYear();
   const currentCardItems = currentCard
     ? visibleItems.filter(
-        (transaction) => transaction.card === currentCard.name,
+        (transaction) =>
+          getCreditCardBankKey(transaction.card) === effectiveSelectedCardKey ||
+          transaction.card === currentCard.name,
       )
     : [];
   const currentInvoicePeriodKey =
@@ -476,8 +493,15 @@ export const Main = () => {
       getCardTransaction(),
       getUserCreditCards(),
     ]);
-    setItems(sortItemByDate(transactions || []));
-    setUserCards(creditCards || []);
+    const validCards = (creditCards || []).filter(({ bankKey }) =>
+      isBankKey(bankKey),
+    );
+    const reconciled = await reconcilePaidCardTransactions(
+      validCards,
+      transactions || [],
+    );
+    setItems(sortItemByDate(reconciled));
+    setUserCards(validCards);
   };
 
   const handleAddNewItem = async () => {
@@ -607,7 +631,9 @@ export const Main = () => {
           dueDay: billingDueDay,
         },
       );
+      const refreshedTransactions = await getCardTransaction();
 
+      setItems(sortItemByDate(refreshedTransactions || []));
       setUserCards((currentCards) =>
         currentCards.map((currentCard) => {
           if (currentCard.bankKey !== updatedCard.bankKey) {
@@ -676,14 +702,15 @@ export const Main = () => {
       setIsPayingInvoice(true);
       setInvoicePaymentError("");
 
-      const { card: updatedCard } = await payCreditCardInvoice({
-        bankKey: effectiveSelectedCardKey,
-        periodKey: currentInvoicePeriodKey,
-        amountPaid: invoicePaymentAmount,
-        paidAt: invoicePaymentDate,
-        periodPurchases: invoicePurchasesAmount,
-        interest: invoiceRolledOverAmount > 0 ? invoicePaymentInterest : 0,
-      });
+      const { card: updatedCard, paidTransactionIds } =
+        await payCreditCardInvoice({
+          bankKey: effectiveSelectedCardKey,
+          periodKey: currentInvoicePeriodKey,
+          amountPaid: invoicePaymentAmount,
+          paidAt: invoicePaymentDate,
+          periodPurchases: invoicePurchasesAmount,
+          interest: invoiceRolledOverAmount > 0 ? invoicePaymentInterest : 0,
+        });
 
       setUserCards((currentCards) =>
         currentCards.map((currentCard) => {
@@ -701,7 +728,11 @@ export const Main = () => {
         }),
       );
 
-      const paidTxIds = new Set(filterItems.map((i) => i.id));
+      const paidTxIds = new Set(
+        paidTransactionIds.length > 0
+          ? paidTransactionIds
+          : filterItems.map((i) => i.id),
+      );
       setItems((currentItems) =>
         currentItems.map((item) =>
           paidTxIds.has(item.id)
@@ -773,19 +804,21 @@ export const Main = () => {
 
     const filteredItems = currentCardItems.filter(
       (item) =>
-        getInvoicePeriodKeyForDate(
-          item.date,
+        getTransactionInvoicePeriodKey(
+          item,
           currentCardClosingDay,
           currentCardDueDay,
+          currentCardPaidPeriodKeys,
         ) === currentInvoicePeriodKey,
     );
 
     const lastItems = currentCardItems.filter(
       (item) =>
-        getInvoicePeriodKeyForDate(
-          item.date,
+        getTransactionInvoicePeriodKey(
+          item,
           currentCardClosingDay,
           currentCardDueDay,
+          currentCardPaidPeriodKeys,
         ) === previousInvoicePeriodKey,
     );
 

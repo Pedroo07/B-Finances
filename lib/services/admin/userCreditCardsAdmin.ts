@@ -7,8 +7,8 @@ import {
   getInvoiceDateRange,
   getInvoiceDueDate,
   getInvoicePeriodKey,
-  getInvoicePeriodKeyForDate,
   getInvoicePeriodKeyForDueDate,
+  getTransactionInvoicePeriodKey,
   isValidBillingDay,
 } from "@/lib/creditCards/billing";
 import {
@@ -22,6 +22,10 @@ import {
   getInvoicePeriodsWithBalance,
   roundMoney,
 } from "@/lib/creditCards/invoiceBalance";
+import {
+  getSettledPaidPeriodKeys,
+  reconcilePaidInvoiceTransactionsForCard,
+} from "@/lib/creditCards/reconcile";
 import type { CreditCardInvoicePayment } from "@/lib/entities/userCreditCard";
 
 export type { CreditCardInvoicePayment };
@@ -185,6 +189,42 @@ async function getTransactionsForResolvedCard(
   });
 }
 
+function groupCardTransactionsByPeriod(
+  card: UserCreditCard & { closingDay: number; dueDay: number },
+  cardTransactions: CardTransaction[],
+  excludePaidPeriodKey?: string,
+): {
+  reconciled: CardTransaction[];
+  byPeriod: Record<string, CardTransaction[]>;
+  totalsByPeriod: Record<string, number>;
+} {
+  const { transactions: reconciled } = reconcilePaidInvoiceTransactionsForCard(
+    card,
+    cardTransactions,
+  );
+  const settledPeriodKeys = getSettledPaidPeriodKeys(card, reconciled);
+  if (excludePaidPeriodKey) {
+    settledPeriodKeys.delete(excludePaidPeriodKey);
+  }
+
+  const byPeriod: Record<string, CardTransaction[]> = {};
+  const totalsByPeriod: Record<string, number> = {};
+
+  for (const tx of reconciled) {
+    const periodKey = getTransactionInvoicePeriodKey(
+      tx,
+      card.closingDay,
+      card.dueDay,
+      settledPeriodKeys,
+    );
+    (byPeriod[periodKey] ??= []).push(tx);
+    totalsByPeriod[periodKey] =
+      (totalsByPeriod[periodKey] || 0) + Math.abs(tx.amount);
+  }
+
+  return { reconciled, byPeriod, totalsByPeriod };
+}
+
 async function resolvePaymentPeriodKey(
   userId: string,
   transactionCardName: string,
@@ -201,18 +241,9 @@ async function resolvePaymentPeriodKey(
     userId,
     transactionCardName,
   );
-  const purchasesByPeriod = transactions.reduce<Record<string, number>>(
-    (totals, transaction) => {
-      const periodKey = getInvoicePeriodKeyForDate(
-        transaction.date,
-        card.closingDay,
-        card.dueDay,
-      );
-      totals[periodKey] =
-        (totals[periodKey] || 0) + Math.abs(transaction.amount);
-      return totals;
-    },
-    {},
+  const { totalsByPeriod: purchasesByPeriod } = groupCardTransactionsByPeriod(
+    card,
+    transactions,
   );
 
   const openPeriods = getInvoicePeriodsWithBalance(
@@ -272,23 +303,18 @@ export async function getCardInvoiceSummary(
   assertCardBillingConfigured(card);
 
   const periodKey = getInvoicePeriodKey(year, month);
-  const { startDate, endDate } = getInvoiceDateRange(
-    periodKey,
-    card.closingDay,
-    card.dueDay,
-  );
-
-  const transactions = await getTransactionsForResolvedCard(
+  const allCardTransactions = await getTransactionsForResolvedCard(
     userId,
     transactionCardName,
-    startDate,
-    endDate,
+  );
+  const { byPeriod, totalsByPeriod } = groupCardTransactionsByPeriod(
+    card,
+    allCardTransactions,
   );
 
-  const purchases = transactions.reduce(
-    (sum, transaction) => sum + Math.abs(transaction.amount),
-    0,
-  );
+  const purchases = totalsByPeriod[periodKey] || 0;
+  const transactions = byPeriod[periodKey] ?? [];
+  void transactions;
 
   const amount = computeInvoiceBalance({
     purchases,
@@ -326,16 +352,16 @@ export async function getCurrentCardInvoiceTransactions(
     card.closingDay,
     card.dueDay,
   );
-  const transactions = await getTransactionsForResolvedCard(
+  const allCardTransactions = await getTransactionsForResolvedCard(
     userId,
     transactionCardName,
-    startDate,
-    endDate,
   );
-  const purchases = transactions.reduce(
-    (sum, transaction) => sum + Math.abs(transaction.amount),
-    0,
+  const { byPeriod, totalsByPeriod } = groupCardTransactionsByPeriod(
+    card,
+    allCardTransactions,
   );
+  const transactions = byPeriod[periodKey] ?? [];
+  const purchases = totalsByPeriod[periodKey] || 0;
   const balance = computeInvoiceBalance({
     purchases,
     invoices: card.invoices,
@@ -374,21 +400,17 @@ export async function payCardInvoice(
     options.year,
     options.month,
   );
-  const { startDate, endDate } = getInvoiceDateRange(
-    periodKey,
-    card.closingDay,
-    card.dueDay,
-  );
-  const periodTransactions = await getTransactionsForResolvedCard(
+  const allCardTransactions = await getTransactionsForResolvedCard(
     userId,
     transactionCardName,
-    startDate,
-    endDate,
   );
-  const purchases = periodTransactions.reduce(
-    (sum, transaction) => sum + Math.abs(transaction.amount),
-    0,
+  const { byPeriod, totalsByPeriod } = groupCardTransactionsByPeriod(
+    card,
+    allCardTransactions,
+    periodKey,
   );
+  const periodTransactions = byPeriod[periodKey] ?? [];
+  const purchases = totalsByPeriod[periodKey] || 0;
 
   const existingInvoiceBill = await findCreditCardInvoiceBill(
     userId,
@@ -475,6 +497,22 @@ export async function payCardInvoice(
       },
       { merge: true },
     );
+
+    for (const tx of periodTransactions) {
+      if (tx.invoicePaid && tx.invoicePeriodKey && tx.invoicePeriodKey !== periodKey) {
+        continue;
+      }
+      firestoreTransaction.update(
+        db.collection(`users/${userId}/cardTransactions`).doc(tx.id),
+        {
+          invoicePaid: true,
+          invoicePeriodKey: periodKey,
+          invoicePaidAt: paymentDate,
+          invoicePaymentTransactionId: transactionRef.id,
+          invoicePeriodLabel: `Fatura ${periodKey}`,
+        },
+      );
+    }
 
     return {
       paid: entry.amount,
@@ -577,25 +615,16 @@ export function buildOpenCardInvoices(
     const dueDay = card.dueDay;
     const cardIdentifier = card.bankKey ?? card.id;
     const targetBankKey = getCreditCardBankKey(card.bankKey ?? card.id);
-    const totalsByPeriod = transactions.reduce<Record<string, number>>(
-      (totals, transaction) => {
-        const transactionBankKey = getCreditCardBankKey(transaction.card);
-        const cardMatches = targetBankKey
-          ? targetBankKey === transactionBankKey
-          : getCreditCardName(transaction.card) ===
+    const matchingTransactions = transactions.filter((transaction) => {
+      const transactionBankKey = getCreditCardBankKey(transaction.card);
+      return targetBankKey
+        ? targetBankKey === transactionBankKey
+        : getCreditCardName(transaction.card) ===
             getCreditCardName(cardIdentifier);
-        if (!cardMatches) return totals;
-
-        const periodKey = getInvoicePeriodKeyForDate(
-          transaction.date,
-          closingDay,
-          dueDay,
-        );
-        totals[periodKey] =
-          (totals[periodKey] || 0) + Math.abs(transaction.amount);
-        return totals;
-      },
-      {},
+    });
+    const { totalsByPeriod } = groupCardTransactionsByPeriod(
+      card as UserCreditCard & { closingDay: number; dueDay: number },
+      matchingTransactions,
     );
 
     for (const periodKey of getInvoicePeriodsWithBalance(

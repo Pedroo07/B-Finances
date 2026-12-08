@@ -4,6 +4,7 @@ import {
   addDoc,
   deleteDoc,
   deleteField,
+  getDoc,
   getDocs,
   query,
   where,
@@ -11,10 +12,15 @@ import {
 } from "firebase/firestore";
 import { db } from "../firebase";
 import { CardTransaction } from "../entities/cardTransaction";
+import { UserCreditCard } from "../entities/userCreditCard";
 import { getAuth } from "firebase/auth";
 import { buildInstallmentSchedule } from "../creditCards/installments";
 import { getCreditCardBankKey } from "../creditCards/catalog";
-import { getTransactionInvoicePeriodKey } from "../creditCards/billing";
+import {
+  getCardPaidPeriodKeys,
+  getTransactionInvoicePeriodKey,
+} from "../creditCards/billing";
+import { reconcilePaidInvoiceTransactionsForCards } from "../creditCards/reconcile";
 import { getCachedData, invalidateCachedData, setCachedData } from "./clientCache";
 
 export type CardTransactionDto = {
@@ -161,6 +167,8 @@ export async function getCardTransaction(): Promise<CardTransaction[]> {
   return items;
 }
 
+const FIRESTORE_BATCH_LIMIT = 400;
+
 export async function markCardTransactionsAsPaid(params: {
   bankKey: string;
   periodKey: string;
@@ -169,38 +177,88 @@ export async function markCardTransactionsAsPaid(params: {
   closingDay: number;
   dueDay: number;
   periodLabel?: string;
+  paidPeriodKeys?: Set<string> | Iterable<string>;
 }): Promise<string[]> {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
 
   const cardsRef = getUserCardCollection();
   const snapshot = await getDocs(cardsRef);
-  const batch = writeBatch(db);
-  const updatedIds: string[] = [];
+  const bankDocs = snapshot.docs.filter(
+    (docSnap) =>
+      getCreditCardBankKey((docSnap.data() as CardTransaction).card) ===
+      params.bankKey,
+  );
 
-  for (const docSnap of snapshot.docs) {
+  let cardInvoices: UserCreditCard["invoices"] | undefined;
+  if (!params.paidPeriodKeys) {
+    try {
+      const cardSnap = await getDoc(
+        doc(db, `users/${user.uid}/creditCards`, params.bankKey),
+      );
+      cardInvoices = cardSnap.exists()
+        ? (cardSnap.data() as UserCreditCard).invoices
+        : undefined;
+    } catch {
+      cardInvoices = undefined;
+    }
+  }
+
+  const priorPaidPeriodKeys = new Set<string>(
+    params.paidPeriodKeys
+      ? params.paidPeriodKeys
+      : getCardPaidPeriodKeys(cardInvoices),
+  );
+  for (const key of getCardPaidPeriodKeys(
+    null,
+    bankDocs.map((docSnap) => docSnap.data() as CardTransaction),
+  )) {
+    priorPaidPeriodKeys.add(key);
+  }
+  priorPaidPeriodKeys.delete(params.periodKey);
+
+  const docsToUpdate: typeof bankDocs = [];
+
+  for (const docSnap of bankDocs) {
     const data = docSnap.data() as CardTransaction;
-    if (getCreditCardBankKey(data.card) !== params.bankKey) continue;
+    if (
+      data.invoicePaid &&
+      data.invoicePeriodKey &&
+      data.invoicePeriodKey !== params.periodKey
+    ) {
+      continue;
+    }
 
     const txPeriod = getTransactionInvoicePeriodKey(
       data,
       params.closingDay,
       params.dueDay,
+      priorPaidPeriodKeys,
     );
     if (txPeriod !== params.periodKey) continue;
 
-    batch.update(docSnap.ref, {
-      invoicePaid: true,
-      invoicePeriodKey: params.periodKey,
-      invoicePaidAt: params.paidAt,
-      invoicePaymentTransactionId: params.paymentTransactionId,
-      ...(params.periodLabel && { invoicePeriodLabel: params.periodLabel }),
-    });
-    updatedIds.push(docSnap.id);
+    docsToUpdate.push(docSnap);
+  }
+
+  const updatedIds: string[] = [];
+
+  for (let i = 0; i < docsToUpdate.length; i += FIRESTORE_BATCH_LIMIT) {
+    const chunk = docsToUpdate.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    for (const docSnap of chunk) {
+      batch.update(docSnap.ref, {
+        invoicePaid: true,
+        invoicePeriodKey: params.periodKey,
+        invoicePaidAt: params.paidAt,
+        invoicePaymentTransactionId: params.paymentTransactionId,
+        ...(params.periodLabel && { invoicePeriodLabel: params.periodLabel }),
+      });
+      updatedIds.push(docSnap.id);
+    }
+    await batch.commit();
   }
 
   if (updatedIds.length > 0) {
-    await batch.commit();
     invalidateCachedData("cardTransactions", user.uid);
   }
 
@@ -223,20 +281,70 @@ export async function unmarkCardTransactionsAsPaid(
 
   if (snapshot.empty) return [];
 
-  const batch = writeBatch(db);
   const updatedIds: string[] = [];
 
-  for (const docSnap of snapshot.docs) {
-    batch.update(docSnap.ref, {
-      invoicePaid: deleteField(),
-      invoicePaymentTransactionId: deleteField(),
-      invoicePaidAt: deleteField(),
-      invoicePeriodLabel: deleteField(),
-    });
-    updatedIds.push(docSnap.id);
+  for (let i = 0; i < snapshot.docs.length; i += FIRESTORE_BATCH_LIMIT) {
+    const chunk = snapshot.docs.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    for (const docSnap of chunk) {
+      batch.update(docSnap.ref, {
+        invoicePaid: deleteField(),
+        invoicePeriodKey: deleteField(),
+        invoicePaymentTransactionId: deleteField(),
+        invoicePaidAt: deleteField(),
+        invoicePeriodLabel: deleteField(),
+      });
+      updatedIds.push(docSnap.id);
+    }
+    await batch.commit();
   }
 
-  await batch.commit();
   invalidateCachedData("cardTransactions", user.uid);
   return updatedIds;
+}
+
+export async function reconcilePaidCardTransactions(
+  cards: UserCreditCard[],
+  transactions: CardTransaction[],
+): Promise<CardTransaction[]> {
+  if (cards.length === 0 || transactions.length === 0) {
+    return transactions;
+  }
+
+  const { updates, transactions: reconciled } =
+    reconcilePaidInvoiceTransactionsForCards(cards, transactions);
+
+  if (updates.length === 0) {
+    return transactions;
+  }
+
+  const user = auth.currentUser;
+  if (user) {
+    try {
+      for (let i = 0; i < updates.length; i += FIRESTORE_BATCH_LIMIT) {
+        const chunk = updates.slice(i, i + FIRESTORE_BATCH_LIMIT);
+        const batch = writeBatch(db);
+        for (const update of chunk) {
+          const docRef = doc(db, `users/${user.uid}/cardTransactions`, update.id);
+          batch.update(docRef, {
+            invoicePaid: true,
+            invoicePeriodKey: update.invoicePeriodKey,
+            ...(update.invoicePaidAt && { invoicePaidAt: update.invoicePaidAt }),
+            ...(update.invoicePaymentTransactionId && {
+              invoicePaymentTransactionId: update.invoicePaymentTransactionId,
+            }),
+            ...(update.invoicePeriodLabel && {
+              invoicePeriodLabel: update.invoicePeriodLabel,
+            }),
+          });
+        }
+        await batch.commit();
+      }
+      setCachedData("cardTransactions", reconciled, user.uid);
+    } catch (error) {
+      console.error("Error persisting reconciled card transactions:", error);
+    }
+  }
+
+  return reconciled;
 }

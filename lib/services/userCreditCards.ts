@@ -15,7 +15,11 @@ import {
   UserCreditCard,
 } from "../entities/userCreditCard";
 import { Transaction } from "../entities/transaction";
-import { getInvoiceDueDate, isValidBillingDay } from "../creditCards/billing";
+import {
+  getCardPaidPeriodKeys,
+  getInvoiceDueDate,
+  isValidBillingDay,
+} from "../creditCards/billing";
 import { getCreditCardBankKey, getCreditCardName } from "../creditCards/catalog";
 import {
   appendInvoicePayment,
@@ -26,7 +30,11 @@ import {
   findCreditCardInvoiceBill,
   getCreditCardInvoiceBillId,
 } from "./billAccounts";
-import { markCardTransactionsAsPaid } from "./cardTransactions";
+import {
+  getCardTransaction,
+  markCardTransactionsAsPaid,
+  reconcilePaidCardTransactions,
+} from "./cardTransactions";
 import { BillAccount } from "../entities/billAccount";
 import { CardTransaction } from "../entities/cardTransaction";
 import { getCachedData, invalidateCachedData, setCachedData } from "./clientCache";
@@ -327,6 +335,28 @@ export async function updateUserCreditCardBilling(
   assertValidBilling(billing);
 
   const cardRef = doc(db, `users/${user.uid}/creditCards`, bankKey);
+  try {
+    const existingCardSnap = await getDoc(cardRef);
+    if (existingCardSnap.exists()) {
+      const existingCard = {
+        id: existingCardSnap.id,
+        ...existingCardSnap.data(),
+      } as UserCreditCard;
+      if (
+        isValidBillingDay(existingCard.closingDay) &&
+        isValidBillingDay(existingCard.dueDay) &&
+        Object.keys(existingCard.invoices ?? {}).length > 0
+      ) {
+        const cardTxs =
+          getCachedData<CardTransaction[]>("cardTransactions", user.uid) ??
+          (await getCardTransaction());
+        await reconcilePaidCardTransactions([existingCard], cardTxs);
+      }
+    }
+  } catch (err) {
+    console.warn("Could not reconcile paid invoices before billing update:", err);
+  }
+
   const data = {
     bankKey,
     closingDay: billing.closingDay,
@@ -369,6 +399,7 @@ export async function payCreditCardInvoice(
 ): Promise<{
   card: UserCreditCard;
   transaction: Transaction;
+  paidTransactionIds: string[];
 }> {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
@@ -392,6 +423,7 @@ export async function payCreditCardInvoice(
   const cardName = getCreditCardName(data.bankKey);
   let resolvedClosingDay: number | undefined;
   let resolvedDueDay: number | undefined;
+  let priorInvoices: Record<string, CreditCardInvoicePayment> | undefined;
 
   const result = await runTransaction(db, async (firestoreTransaction) => {
     const cardDoc = await firestoreTransaction.get(cardRef);
@@ -399,6 +431,7 @@ export async function payCreditCardInvoice(
       ? (cardDoc.data() as UserCreditCard)
       : null;
     const invoices = cardData?.invoices ?? {};
+    priorInvoices = invoices;
     resolvedClosingDay = cardData?.closingDay;
     resolvedDueDay = cardData?.dueDay;
 
@@ -480,12 +513,14 @@ export async function payCreditCardInvoice(
     };
   });
 
+  let paidTransactionIds: string[] = [];
+
   if (
     isValidBillingDay(resolvedClosingDay) &&
     isValidBillingDay(resolvedDueDay)
   ) {
     try {
-      await markCardTransactionsAsPaid({
+      paidTransactionIds = await markCardTransactionsAsPaid({
         bankKey: data.bankKey,
         periodKey: data.periodKey,
         paymentTransactionId: transactionRef.id,
@@ -493,6 +528,7 @@ export async function payCreditCardInvoice(
         closingDay: resolvedClosingDay,
         dueDay: resolvedDueDay,
         periodLabel: `Fatura ${data.periodKey}`,
+        paidPeriodKeys: getCardPaidPeriodKeys(priorInvoices),
       });
     } catch (err) {
       console.error("Error marking card transactions as paid:", err);
@@ -504,5 +540,8 @@ export async function payCreditCardInvoice(
     user.uid,
   );
 
-  return result;
+  return {
+    ...result,
+    paidTransactionIds,
+  };
 }

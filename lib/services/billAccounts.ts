@@ -24,6 +24,7 @@ import { getAuth } from "firebase/auth";
 import { TransactionDto } from "./transactions";
 import { Transaction } from "../entities/transaction";
 import {
+  getCardPaidPeriodKeys,
   getInvoicePeriodKeyForDueDate,
   isValidBillingDay,
 } from "../creditCards/billing";
@@ -772,6 +773,7 @@ export async function payBillAccount(
         closingDay: cardData.closingDay,
         dueDay: cardData.dueDay,
         periodLabel: `Fatura ${periodKey}`,
+        paidPeriodKeys: getCardPaidPeriodKeys(cardData.invoices),
       });
     } catch (err) {
       console.error("Error marking card transactions as paid in payBillAccount:", err);

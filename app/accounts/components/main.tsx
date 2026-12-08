@@ -21,7 +21,11 @@ import {
 import { BillAccount } from "@/lib/entities/billAccount";
 import { getTransaction } from "@/lib/services/transactions";
 import { getUserCreditCards } from "@/lib/services/userCreditCards";
-import { getCardTransaction } from "@/lib/services/cardTransactions";
+import {
+  getCardTransaction,
+  reconcilePaidCardTransactions,
+} from "@/lib/services/cardTransactions";
+import { reconcilePaidInvoiceTransactionsForCards } from "@/lib/creditCards/reconcile";
 import { CardTransaction } from "@/lib/entities/cardTransaction";
 import { BANKS, BankKey } from "@/app/CreditCard/banks";
 import {
@@ -368,7 +372,14 @@ export const Main: FC = () => {
     }
     if (cachedTx) setTransactions(cachedTx);
     if (cachedCards) setUserCards(cachedCards);
-    if (cachedCardTx) setCardTransactions(cachedCardTx);
+    if (cachedCardTx) {
+      setCardTransactions(
+        cachedCards
+          ? reconcilePaidInvoiceTransactionsForCards(cachedCards, cachedCardTx)
+              .transactions
+          : cachedCardTx,
+      );
+    }
   }, [user?.uid]);
 
   useEffect(() => {
@@ -385,11 +396,15 @@ export const Main: FC = () => {
             getUserCreditCards(),
             getCardTransaction(),
           ]);
+        const reconciledCardTransactions = await reconcilePaidCardTransactions(
+          cardsData || [],
+          cardTransactionsData || [],
+        );
         if (isMounted) {
           setBills(sortBillsByDate(billsData || []));
           setTransactions(transactionsData || []);
           setUserCards(cardsData || []);
-          setCardTransactions(cardTransactionsData || []);
+          setCardTransactions(reconciledCardTransactions);
           setIsLoading(false);
         }
 
@@ -400,7 +415,7 @@ export const Main: FC = () => {
         const availableBills = [...billsData, ...generatedMonthlyBills];
         const invoiceSummaries = getCreditCardInvoiceSummaries(
           cardsData || [],
-          cardTransactionsData || [],
+          reconciledCardTransactions,
         );
         const hasExistingInvoiceBill = (cardId: string, periodKey: string) => {
           return availableBills.some(
@@ -659,13 +674,27 @@ export const Main: FC = () => {
         await updateBillAccount(selectedBillForPayment.id, { status: "paid" });
       }
 
-      setBills((prev) =>
-        prev.map((bill) =>
-          bill.id === selectedBillForPayment.id
-            ? { ...bill, status: "paid" }
-            : bill,
-        ),
-      );
+      if (isCreditCardInvoiceBill(selectedBillForPayment)) {
+        const [updatedBills, updatedTransactions, updatedCards, updatedCardTx] =
+          await Promise.all([
+            getBillAccounts(),
+            getTransaction(),
+            getUserCreditCards(),
+            getCardTransaction(),
+          ]);
+        setBills(sortBillsByDate(updatedBills));
+        setTransactions(updatedTransactions);
+        setUserCards(updatedCards);
+        setCardTransactions(updatedCardTx);
+      } else {
+        setBills((prev) =>
+          prev.map((bill) =>
+            bill.id === selectedBillForPayment.id
+              ? { ...bill, status: "paid" }
+              : bill,
+          ),
+        );
+      }
       setIsPaymentDialogOpen(false);
       setShowAddTransactionDialog(false);
       setSelectedBillForPayment(null);
